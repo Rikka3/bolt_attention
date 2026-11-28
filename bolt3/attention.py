@@ -190,6 +190,17 @@ class Bolt3Attn(nn.Module):
         self.max_cold_blocks = max(0, int(cfg.get("bolt3_max_cold_blocks", 256)))
         self.cold_topk = max(0, int(cfg.get("bolt3_cold_topk", 0)))
         self.mres_tbptt = max(0, int(cfg.get("bolt3_mres_tbptt", 1)))
+        self._base_S = self.S
+        self._base_S_hh = self.S_hh
+        self._base_S_land = self.S_land
+        self._base_S_proto = self.S_proto
+        self._base_loc_chunks = self.loc_chunks
+        self._base_n_sinks = self.n_sinks
+        self._base_max_cold_blocks = self.max_cold_blocks
+        self.disable_mres = bool(cfg.get("bolt3_disable_mres", False))
+        self.swa_window = max(0, int(cfg.get("bolt3_swa_window", 0)))
+        if self.swa_window > 0:
+            self.set_eval_layout(swa_window=self.swa_window)
 
         self.packed_q_gate = bool(cfg.get("packed_q_gate", False))
         q_out_dim = (H * HD * 2) if self.packed_q_gate else (H * HD)
@@ -222,6 +233,40 @@ class Bolt3Attn(nn.Module):
         self.res_norm = RMSNorm(HD, float(cfg["eps"]))
         with torch.no_grad():
             self.res_norm.weight.fill_(0.05)
+
+    def set_eval_layout(
+        self,
+        *,
+        swa_window: int | None = None,
+        disable_mres: bool | None = None,
+        loc_chunks: int | None = None,
+        n_sinks: int | None = None,
+        max_cold_blocks: int | None = None,
+    ):
+        """Reconfigure inference memory layout (SWA baseline, M_res ablation, local ring) without altering weights."""
+        if swa_window is not None:
+            w = max(0, int(swa_window))
+            self.swa_window = w
+            if w > 0:
+                self.S = self.S_hh = self.S_land = self.S_proto = 0
+                self.disable_mres = True
+                self.loc_chunks = max(2, ((w + self.C - 1) // self.C) + 1)
+            else:
+                self.S = self._base_S
+                self.S_hh = self._base_S_hh
+                self.S_land = self._base_S_land
+                self.S_proto = self._base_S_proto
+                self.loc_chunks = self._base_loc_chunks
+                if disable_mres is None:
+                    self.disable_mres = False
+        if disable_mres is not None:
+            self.disable_mres = bool(disable_mres) if self.swa_window == 0 else True
+        if loc_chunks is not None and self.swa_window == 0:
+            self.loc_chunks = max(2, int(loc_chunks))
+        if n_sinks is not None:
+            self.n_sinks = max(0, int(n_sinks))
+        if max_cold_blocks is not None and self.is_cold_armed:
+            self.max_cold_blocks = max(0, int(max_cold_blocks))
 
     def gamma_delta(self) -> torch.Tensor:
         return (0.9995 * torch.sigmoid(self.log_gamma)).clamp(1e-3, 0.9995).float()
@@ -344,7 +389,7 @@ class Bolt3Attn(nn.Module):
             util = torch.zeros(bh, self.S, device=dev, dtype=torch.float32)
             pm = torch.zeros(bh, self.S, device=dev, dtype=torch.float32)
             act = torch.zeros(bh, self.S, device=dev, dtype=torch.bool)
-            m_res = torch.zeros(bh, hd, hd, device=dev, dtype=torch.float32)
+            m_res = None if self.disable_mres else torch.zeros(bh, hd, hd, device=dev, dtype=torch.float32)
             n_filled = 0
 
         s_hh, s_land, s_proto = self.S_hh, self.S_land, self.S_proto
@@ -500,20 +545,23 @@ class Bolt3Attn(nn.Module):
                 u_hh_up = util[:, :s_hh].scatter(1, bsh, torch.where(wh, hv, torch.gather(util[:, :s_hh], 1, bsh)))
                 util = torch.cat([u_hh_up, util[:, s_hh:]], dim=1)
 
-        k_ev = F.normalize(kr_f.float(), dim=-1)
-        w_ev = b_f.float() * tok_valid.float() if tok_valid is not None else b_f.float()
-        gram = torch.bmm(k_ev, k_ev.transpose(-1, -2)).abs()
-        gersh = torch.bmm(gram, w_ev.unsqueeze(-1)).squeeze(-1).clamp_min(1.0)
-        beta_safe = (w_ev / gersh).unsqueeze(-1)
-        v_pred = torch.bmm(k_ev, m_res)
-        err_v = (v_f.float() - v_pred) * beta_safe
-        gam_bh = gam.repeat(b).view(bh, 1, 1)
-        if tok_valid is not None:
-            row_has = tok_valid.any(dim=-1).view(bh, 1, 1)
-            gam_eff = torch.where(row_has, gam_bh, torch.ones_like(gam_bh))
+        if not self.disable_mres and m_res is not None:
+            k_ev = F.normalize(kr_f.float(), dim=-1)
+            w_ev = b_f.float() * tok_valid.float() if tok_valid is not None else b_f.float()
+            gram = torch.bmm(k_ev, k_ev.transpose(-1, -2)).abs()
+            gersh = torch.bmm(gram, w_ev.unsqueeze(-1)).squeeze(-1).clamp_min(1.0)
+            beta_safe = (w_ev / gersh).unsqueeze(-1)
+            v_pred = torch.bmm(k_ev, m_res)
+            err_v = (v_f.float() - v_pred) * beta_safe
+            gam_bh = gam.repeat(b).view(bh, 1, 1)
+            if tok_valid is not None:
+                row_has = tok_valid.any(dim=-1).view(bh, 1, 1)
+                gam_eff = torch.where(row_has, gam_bh, torch.ones_like(gam_bh))
+            else:
+                gam_eff = gam_bh
+            m_res = gam_eff * m_res + torch.bmm(k_ev.transpose(1, 2), err_v)
         else:
-            gam_eff = gam_bh
-        m_res = gam_eff * m_res + torch.bmm(k_ev.transpose(1, 2), err_v)
+            m_res = None
         n_filled_out = int(act.sum(dim=-1).min().item()) if tok_valid is not None else min(self.S, n_filled + l_tok)
         return ak, av, mass, util, pm, act, m_res, n_filled_out
 
@@ -545,7 +593,7 @@ class Bolt3Attn(nn.Module):
         vb = p_v.unsqueeze(2)
         mb = p_mask.unsqueeze(2)
         pb = p_pos.unsqueeze(2)
-        bb = p_b.unsqueeze(2)
+        bb = p_b.unsqueeze(2) if p_b is not None else None
         if self.cold_topk > 0:
             kmin_new, kmax_new = self._cold_block_bounds(p_kp, p_mask)
         else:
@@ -557,7 +605,7 @@ class Bolt3Attn(nn.Module):
                 vb.clone(),
                 mb.clone(),
                 pb.clone(),
-                bb.clone(),
+                (bb.clone() if bb is not None else None),
             )
             cold_kmin, cold_kmax = kmin_new, kmax_new
         else:
@@ -565,7 +613,7 @@ class Bolt3Attn(nn.Module):
             cold_v = torch.cat([cold_v, vb], dim=2)
             cold_m = torch.cat([cold_m, mb], dim=2)
             cold_pos = torch.cat([cold_pos, pb], dim=2)
-            cold_b = torch.cat([cold_b, bb], dim=2)
+            cold_b = torch.cat([cold_b, bb], dim=2) if (cold_b is not None and bb is not None) else None
             if kmin_new is not None and cold_kmin is not None:
                 cold_kmin = torch.cat([cold_kmin, kmin_new], dim=2)
                 cold_kmax = torch.cat([cold_kmax, kmax_new], dim=2)
@@ -578,13 +626,14 @@ class Bolt3Attn(nn.Module):
                 cold_v[:, :, 0],
                 cold_m[:, :, 0],
                 cold_pos[:, :, 0],
-                cold_b[:, :, 0],
+                (cold_b[:, :, 0] if cold_b is not None else None),
             )
             cold_k = cold_k[:, :, 1:]
             cold_v = cold_v[:, :, 1:]
             cold_m = cold_m[:, :, 1:]
             cold_pos = cold_pos[:, :, 1:]
-            cold_b = cold_b[:, :, 1:]
+            if cold_b is not None:
+                cold_b = cold_b[:, :, 1:]
             if cold_kmin is not None:
                 cold_kmin = cold_kmin[:, :, 1:]
                 cold_kmax = cold_kmax[:, :, 1:]
@@ -786,13 +835,18 @@ class Bolt3Attn(nn.Module):
             s_loc = torch.matmul(qg.float(), loc_k.float().unsqueeze(2).transpose(-1, -2)) * scale
             qi = torch.arange(tc, device=x.device)[:, None]
             kj = torch.arange(loc_k.shape[2], device=x.device)[None, :]
-            s_loc = s_loc.masked_fill(~(kj <= (prev_len + qi)).view(1, 1, 1, tc, -1), float("-inf"))
+            cm_loc = (kj <= (prev_len + qi)).view(1, 1, 1, tc, -1)
+            if self.swa_window > 0 and not (self.is_cold_armed and self.max_cold_blocks > 0):
+                k_pos_loc = (torch.cat([ch[3] for ch in loc_chunks] + [pos_c], dim=2) if loc_chunks else pos_c).view(1, 1, 1, 1, -1)
+                q_pos_loc = pos_c.view(1, 1, 1, tc, 1)
+                cm_loc = cm_loc & ((k_pos_loc < float(self.n_sinks)) | ((q_pos_loc - k_pos_loc) <= float(self.swa_window)))
+            s_loc = s_loc.masked_fill(~cm_loc, float("-inf"))
 
             sp, vp = [], []
-            if sink_k is not None:
+            if sink_k is not None and sink_k.shape[2] > 0:
                 sp.append(torch.matmul(qg.float(), sink_k.float().unsqueeze(2).transpose(-1, -2)) * scale)
                 vp.append(sink_v)
-            if ak is not None:
+            if ak is not None and self.S > 0:
                 ak_eff = apply_rope_pos(
                     ak.view(b, self.HKV, self.S, self.HD), pm.view(b, self.HKV, self.S), inv_freq
                 )
@@ -804,9 +858,10 @@ class Bolt3Attn(nn.Module):
                 sp.append(s_att)
                 vp.append(av.view(b, self.HKV, self.S, self.HD))
 
-            sink_len = sink_k.shape[2] if sink_k is not None else 0
-            loc_off = sink_len + (self.S if ak is not None else 0)
-            att_slice = (sink_len, sink_len + self.S) if ak is not None else None
+            sink_len = sink_k.shape[2] if (sink_k is not None and sink_k.shape[2] > 0) else 0
+            has_att = ak is not None and self.S > 0
+            loc_off = sink_len + (self.S if has_att else 0)
+            att_slice = (sink_len, sink_len + self.S) if has_att else None
             loc_slice = (loc_off, loc_off + loc_k.shape[2])
             sp.append(s_loc)
             vp.append(loc_v)
@@ -838,7 +893,7 @@ class Bolt3Attn(nn.Module):
                     u_hh_m = torch.maximum(util[:, : self.S_hh], att_hit[:, : self.S_hh])
                     util = torch.cat([u_hh_m, util[:, self.S_hh :]], dim=1)
 
-            if m_res is not None:
+            if not self.disable_mres and m_res is not None:
                 ym_c = self.read_mres(qc_r, m_res, ec).to(yc.dtype)
                 if cap_aux:
                     aux_att_parts.append(yc.detach())
@@ -848,7 +903,7 @@ class Bolt3Attn(nn.Module):
                 if cap_aux:
                     aux_att_parts.append(yc.detach())
                     aux_mr_parts.append(torch.zeros_like(yc))
-                if e == T:
+                if e == T and self.training:
                     yc = yc + 0.0 * (
                         ec.sum() + self.res_norm.weight.sum() + self.kappa.sum() + gam.sum() + bc.sum()
                     )
@@ -896,38 +951,39 @@ class Bolt3Attn(nn.Module):
                             ok_p, ok_v, ok_m, ok_pos, ok_b = popped
                             ok_h = cold_hit[:, :, 0]
                             cold_hit = cold_hit[:, :, 1:]
-                            ok_kr = apply_rope_pos(ok_p, -ok_pos.expand(b, self.HKV, self.C), inv_freq)
-                            tok_v_in = (
-                                None
-                                if bool(ok_m.all())
-                                else ok_m.expand(b, self.HKV, -1).reshape(b * self.HKV, -1)
-                            )
-                            ak_d = ak.detach() if ak is not None else None
-                            av_d = av.detach() if av is not None else None
-                            pm_d = pm.detach() if pm is not None else None
-                            detach_mr = self.mres_tbptt > 0 and (((s // self.C) + 1) % self.mres_tbptt == 0)
-                            mr_d = m_res.detach() if (m_res is not None and detach_mr) else m_res
-                            ak, av, mass, util, pm, act, m_res, n_filled = self._consolidate_functional(
-                                ak_d,
-                                av_d,
-                                mass,
-                                util,
-                                pm_d,
-                                act,
-                                mr_d,
-                                ok_kr,
-                                ok_p,
-                                ok_v,
-                                ok_pos,
-                                ok_b,
-                                inv_freq,
-                                diag_eye,
-                                gam,
-                                n_filled=n_filled,
-                                tok_valid=tok_v_in,
-                                obs_hit=ok_h,
-                            )
-                    else:
+                            if self.S > 0 and self.swa_window == 0:
+                                ok_kr = apply_rope_pos(ok_p, -ok_pos.expand(b, self.HKV, self.C), inv_freq)
+                                tok_v_in = (
+                                    None
+                                    if bool(ok_m.all())
+                                    else ok_m.expand(b, self.HKV, -1).reshape(b * self.HKV, -1)
+                                )
+                                ak_d = ak.detach() if ak is not None else None
+                                av_d = av.detach() if av is not None else None
+                                pm_d = pm.detach() if pm is not None else None
+                                detach_mr = self.mres_tbptt > 0 and (((s // self.C) + 1) % self.mres_tbptt == 0)
+                                mr_d = m_res.detach() if (m_res is not None and detach_mr) else m_res
+                                ak, av, mass, util, pm, act, m_res, n_filled = self._consolidate_functional(
+                                    ak_d,
+                                    av_d,
+                                    mass,
+                                    util,
+                                    pm_d,
+                                    act,
+                                    mr_d,
+                                    ok_kr,
+                                    ok_p,
+                                    ok_v,
+                                    ok_pos,
+                                    ok_b,
+                                    inv_freq,
+                                    diag_eye,
+                                    gam,
+                                    n_filled=n_filled,
+                                    tok_valid=tok_v_in,
+                                    obs_hit=ok_h,
+                                )
+                    elif self.S > 0 and self.swa_window == 0:
                         ak_d = ak.detach() if ak is not None else None
                         av_d = av.detach() if av is not None else None
                         pm_d = pm.detach() if pm is not None else None
@@ -964,6 +1020,27 @@ class Bolt3Attn(nn.Module):
         return self.o_proj(out)
 
 
+def configure_bolt3_eval(
+    model,
+    *,
+    swa_window: int | None = None,
+    disable_mres: bool | None = None,
+    loc_chunks: int | None = None,
+    n_sinks: int | None = None,
+    max_cold_blocks: int | None = None,
+):
+    """Apply uniform inference layout overrides across every `Bolt3Attn` block in `model`."""
+    for blk in getattr(model, "blocks", ()):
+        if isinstance(blk.attn, Bolt3Attn):
+            blk.attn.set_eval_layout(
+                swa_window=swa_window,
+                disable_mres=disable_mres,
+                loc_chunks=loc_chunks,
+                n_sinks=n_sinks,
+                max_cold_blocks=max_cold_blocks,
+            )
+
+
 def _steady_block_fast(
     ly: Bolt3Attn,
     norm1,
@@ -993,14 +1070,16 @@ def _steady_block_fast(
     rot_dim = cos.shape[-1]
     q_p = apply_rope_cos_sin(q_r, cos, sin, rot_dim)
     k_p = apply_rope_cos_sin(k_r, cos, sin, rot_dim)
-    beta_n = torch.sigmoid(ly.beta_proj(h)).transpose(1, 2)
-    eta_n = torch.tanh(ly.eta_proj(h)).transpose(1, 2).unsqueeze(-1)
+    use_mres = (not ly.disable_mres) and (m_res is not None)
+    if use_mres:
+        beta_n = torch.sigmoid(ly.beta_proj(h)).transpose(1, 2)
+        eta_n = torch.tanh(ly.eta_proj(h)).transpose(1, 2).unsqueeze(-1)
+        loc_b.index_copy_(2, slot_loc_t, beta_n.to(loc_b.dtype))
 
     buf_k.index_copy_(2, slot_buf_t, k_p.to(buf_k.dtype))
     buf_v.index_copy_(2, slot_buf_t, v_n.to(buf_v.dtype))
     mask_buf.index_copy_(3, slot_buf_t, zero_mask)
     loc_pos.index_copy_(2, slot_loc_t, pos_n)
-    loc_b.index_copy_(2, slot_loc_t, beta_n.to(loc_b.dtype))
 
     qg = q_p.view(b, ly.HKV, ly.G, 1, ly.HD)
     n_tot = buf_k.shape[2]
@@ -1009,10 +1088,17 @@ def _steady_block_fast(
     else:
         scores = torch.matmul(qg.float(), buf_k.float().unsqueeze(2).transpose(-1, -2)) * ly.attn_scale
     scores = scores + mask_buf.view(b, ly.HKV, 1, 1, n_tot)
+    if ly.swa_window > 0 and not (ly.is_cold_armed and ly.max_cold_blocks > 0):
+        w0 = ly.n_sinks + ly.S
+        w1 = w0 + ly.loc_chunks * ly.C
+        swa_ok = (loc_pos < float(ly.n_sinks)) | ((pos_n - loc_pos) <= float(ly.swa_window))
+        scores[..., w0:w1] = scores[..., w0:w1].masked_fill(~swa_ok.view(b, 1, 1, 1, w1 - w0), float("-inf"))
     probs = F.softmax(scores, dim=-1)
-    util_acc.add_(probs[..., ly.n_sinks : n_tot].mean(dim=2).reshape(b * ly.HKV, n_tot - ly.n_sinks))
+    if ly.swa_window == 0:
+        util_acc.add_(probs[..., ly.n_sinks : n_tot].mean(dim=2).reshape(b * ly.HKV, n_tot - ly.n_sinks))
     y = torch.matmul(probs.to(buf_v.dtype), buf_v.unsqueeze(2)).reshape(b, ly.H, 1, ly.HD)
-    y = y + ly.read_mres(q_r, m_res, eta_n).to(y.dtype)
+    if use_mres:
+        y = y + ly.read_mres(q_r, m_res, eta_n).to(y.dtype)
 
     out = y.transpose(1, 2).reshape(b, 1, ly.H * ly.HD)
     if gate is not None:
@@ -1048,10 +1134,10 @@ class _Bolt3GraphRunner:
         b3_layers = [blk.attn for blk in model.blocks if isinstance(blk.attn, Bolt3Attn)]
         ly0 = b3_layers[0] if b3_layers else None
         self.C = ly0.C if ly0 is not None else 128
-        self.loc_span = (ly0.loc_chunks * ly0.C) if ly0 is not None else self.C
-        self.W1 = (ly0.n_sinks + ly0.S + self.loc_span) if ly0 is not None else self.C
+        self.loc_span = max((ly.loc_chunks * ly.C for ly in b3_layers), default=self.C)
+        self.W1 = max((ly.n_sinks + ly.S + ly.loc_chunks * ly.C for ly in b3_layers), default=self.C)
 
-        self.states: list[torch.Tensor] = []
+        self.states: list[torch.Tensor | None] = []
         self.conv_states: list[torch.Tensor | None] = []
         self.buf_k: list[torch.Tensor | None] = []
         self.buf_v: list[torch.Tensor | None] = []
@@ -1066,14 +1152,18 @@ class _Bolt3GraphRunner:
                 c_cap = self.cold_caps[li]
                 l_span = ly.loc_chunks * ly.C
                 n_tot = ly.n_sinks + ly.S + l_span + c_cap * ly.C
-                self.states.append(torch.zeros(batch_size, ly.HKV, ly.HD, ly.HD, device=device, dtype=torch.float32))
+                self.states.append(
+                    None if ly.disable_mres else torch.zeros(batch_size, ly.HKV, ly.HD, ly.HD, device=device, dtype=torch.float32)
+                )
                 self.conv_states.append(None)
                 self.buf_k.append(torch.zeros(batch_size, ly.HKV, n_tot, ly.HD, device=device, dtype=dtype))
                 self.buf_v.append(torch.zeros(batch_size, ly.HKV, n_tot, ly.HD, device=device, dtype=dtype))
                 self.mask_buf.append(torch.zeros(batch_size, ly.HKV, 1, n_tot, device=device, dtype=torch.float32))
-                self.util_acc.append(torch.zeros(batch_size * ly.HKV, n_tot - ly.n_sinks, device=device, dtype=torch.float32))
+                self.util_acc.append(torch.zeros(batch_size * ly.HKV, max(0, n_tot - ly.n_sinks), device=device, dtype=torch.float32))
                 self.loc_pos.append(torch.zeros(batch_size, 1, l_span, device=device, dtype=torch.float32))
-                self.loc_b.append(torch.zeros(batch_size, ly.HKV, l_span, device=device, dtype=dtype))
+                self.loc_b.append(
+                    None if ly.disable_mres else torch.zeros(batch_size, ly.HKV, l_span, device=device, dtype=dtype)
+                )
             elif isinstance(ly, GatedDeltaNet):
                 self.states.append(
                     torch.zeros(batch_size, ly.num_v_heads, ly.head_k_dim, ly.head_v_dim, device=device, dtype=torch.float32)
@@ -1241,10 +1331,11 @@ class Bolt3Decoder:
         for blk in model.blocks:
             ly = blk.attn
             if isinstance(ly, Bolt3Attn):
+                mres_b = 0 if ly.disable_mres else (ly.HKV * ly.HD * ly.HD * 4)
+                att_b = (2 * ly.S * ly.HKV * ly.HD * 2 + 3 * ly.S * ly.HKV * 4) if ly.S > 0 else 0
                 flat += (
-                    ly.HKV * ly.HD * ly.HD * 4
-                    + 2 * ly.S * ly.HKV * ly.HD * 2
-                    + 3 * ly.S * ly.HKV * 4
+                    mres_b
+                    + att_b
                     + 2 * ly.loc_chunks * ly.C * ly.HKV * ly.HD * 2
                     + 2 * ly.n_sinks * ly.HKV * ly.HD * 2
                 )
@@ -1275,7 +1366,11 @@ class Bolt3Decoder:
         for li, blk in enumerate(model.blocks):
             ly = blk.attn
             if isinstance(ly, Bolt3Attn):
-                states[li] = torch.zeros(batch_size, ly.HKV, ly.HD, ly.HD, device=device, dtype=state_dtype)
+                states[li] = (
+                    None
+                    if ly.disable_mres
+                    else torch.zeros(batch_size, ly.HKV, ly.HD, ly.HD, device=device, dtype=state_dtype)
+                )
                 kv_caches[li] = {
                     "ak": None,
                     "ak_eff": None,
@@ -1522,14 +1617,14 @@ class Bolt3Decoder:
             else:
                 mask_buf[:, :, :, :ns] = 0.0
 
-        if sc["ak"] is not None:
+        if sc["ak"] is not None and ly.S > 0:
             if sc.get("ak_eff") is None or sc.get("att_bias") is None:
                 self._refresh_attractor_cache(sc, ly, b, inv_freq)
             buf_k[:, :, ly.n_sinks : w0] = sc["ak_eff"].to(device=device, dtype=dt)
             buf_v[:, :, ly.n_sinks : w0] = sc["av"].view(b, ly.HKV, ly.S, ly.HD).to(device=device, dtype=dt)
             mask_buf[:, :, :, ly.n_sinks : w0] = sc["att_bias"].view(b, ly.HKV, 1, ly.S)
 
-        acc_len = n_tot - ly.n_sinks
+        acc_len = max(0, n_tot - ly.n_sinks)
         old_acc = sc.get("util_acc")
         if old_acc is None or old_acc.shape != (b * ly.HKV, acc_len) or old_acc.device != device:
             new_acc = torch.zeros(b * ly.HKV, acc_len, device=device, dtype=torch.float32)
@@ -1540,10 +1635,17 @@ class Bolt3Decoder:
 
         if sc.get("loc_pos") is None or sc["loc_pos"].shape != (b, 1, l_span):
             sc["loc_pos"] = torch.zeros(b, 1, l_span, device=device, dtype=torch.float32)
-            sc["loc_b"] = torch.zeros(b, ly.HKV, l_span, device=device, dtype=dt)
+            sc["loc_b"] = (
+                None if ly.disable_mres else torch.zeros(b, ly.HKV, l_span, device=device, dtype=dt)
+            )
             sc["loc_valid"] = torch.zeros(b, 1, l_span, device=device, dtype=torch.bool)
         else:
-            sc["loc_b"] = sc["loc_b"].to(device=device, dtype=dt)
+            if ly.disable_mres:
+                sc["loc_b"] = None
+            elif sc.get("loc_b") is None or sc["loc_b"].shape != (b, ly.HKV, l_span):
+                sc["loc_b"] = torch.zeros(b, ly.HKV, l_span, device=device, dtype=dt)
+            else:
+                sc["loc_b"] = sc["loc_b"].to(device=device, dtype=dt)
             if sc["loc_k"] is not None and (sc["loc_k"].data_ptr() != buf_k[:, :, w0:w1].data_ptr()):
                 buf_k[:, :, w0:w1] = sc["loc_k"].to(device=device, dtype=dt)
                 buf_v[:, :, w0:w1] = sc["loc_v"].to(device=device, dtype=dt)
@@ -1614,15 +1716,19 @@ class Bolt3Decoder:
             p_kp = (sc["buf_k"][:, :, w0 + p_s : w0 + p_e] if unified else sc["loc_k"][:, :, p_s:p_e]).clone()
             p_v = (sc["buf_v"][:, :, w0 + p_s : w0 + p_e] if unified else sc["loc_v"][:, :, p_s:p_e]).clone()
             p_pos = sc["loc_pos"][:, :, p_s:p_e].clone()
-            p_b = sc["loc_b"][:, :, p_s:p_e].clone()
+            p_b = (
+                sc["loc_b"][:, :, p_s:p_e].clone()
+                if (not ly.disable_mres and sc.get("loc_b") is not None)
+                else None
+            )
             p_val = sc["loc_valid"][:, :, p_s:p_e].clone()
-            p_kr = apply_rope_pos(p_kp, -p_pos.expand(b, ly.HKV, ly.C), inv_freq)
+            p_kr = apply_rope_pos(p_kp, -p_pos.expand(b, ly.HKV, ly.C), inv_freq) if ly.S > 0 else None
             p_hit = (
                 sc["util_acc"][:, ly.S + p_s : ly.S + p_e].clone().view(b, ly.HKV, ly.C)
-                if sc.get("util_acc") is not None
+                if (ly.S > 0 and sc.get("util_acc") is not None)
                 else torch.zeros(b, ly.HKV, ly.C, device=device, dtype=torch.float32)
             )
-            if unified and ly.is_cold_armed and ly.max_cold_blocks > 0 and sc.get("cold_k_blk") is not None:
+            if unified and ly.is_cold_armed and ly.max_cold_blocks > 0 and ly.S > 0 and sc.get("cold_k_blk") is not None:
                 n_cb_old = int(sc["cold_k_blk"].shape[2])
                 if sc.get("util_acc") is not None and sc["util_acc"].shape[1] >= c_acc_lo + n_cb_old * ly.C:
                     sc["cold_hit"] = sc["util_acc"][:, c_acc_lo : c_acc_lo + n_cb_old * ly.C].clone().view(b, ly.HKV, n_cb_old, ly.C)
@@ -1637,14 +1743,9 @@ class Bolt3Decoder:
                 sc["sink_filled"] = torch.full((b,), ns, device=device, dtype=torch.long)
                 c_mask_f = torch.ones(b, 1, p_kp.shape[2], device=device, dtype=torch.bool)
                 c_mask_f[:, :, :ns] = False
-                p_kr, p_kp, p_v, p_pos, p_b, p_hit = (
-                    p_kr[:, :, ns:],
-                    p_kp[:, :, ns:],
-                    p_v[:, :, ns:],
-                    p_pos[:, :, ns:],
-                    p_b[:, :, ns:],
-                    p_hit[:, :, ns:],
-                )
+                p_kr = p_kr[:, :, ns:] if p_kr is not None else None
+                p_kp, p_v, p_pos, p_hit = p_kp[:, :, ns:], p_v[:, :, ns:], p_pos[:, :, ns:], p_hit[:, :, ns:]
+                p_b = p_b[:, :, ns:] if p_b is not None else None
                 tok_valid_in = (
                     torch.ones(b * ly.HKV, p_kp.shape[2], device=device, dtype=torch.bool)
                     if (sc["act"] is not None and not bool(sc["act"].all()))
@@ -1725,47 +1826,59 @@ class Bolt3Decoder:
                         sc["t2_kmax"] = kmax_t2.clone() if sc.get("t2_kmax") is None else torch.cat([sc["t2_kmax"], kmax_t2], dim=2)
                     ok_h = sc["cold_hit"][:, :, 0]
                     sc["cold_hit"] = sc["cold_hit"][:, :, 1:]
-                    ok_kr = apply_rope_pos(ok_p, -ok_pos.expand(b, ly.HKV, ly.C), inv_freq)
-                    tok_valid_pop = (
-                        ok_m.expand(b, ly.HKV, -1).reshape(b * ly.HKV, -1)
-                        if ((sc["act"] is not None and not bool(sc["act"].all())) or not bool(ok_m.all()))
-                        else None
-                    )
-                    eye = self._diag_eye_cache.get(device)
-                    if eye is None:
-                        eye = torch.eye(ly.S, device=device, dtype=torch.bool).unsqueeze(0)
-                        self._diag_eye_cache[device] = eye
-                    m_in = states[li].view(b * ly.HKV, ly.HD, ly.HD)
-                    sc["ak"], sc["av"], sc["mass"], sc["util"], sc["pm"], sc["act"], m_out, sc["n_filled"] = (
-                        ly._consolidate_functional(
-                            sc["ak"],
-                            sc["av"],
-                            sc["mass"],
-                            sc["util"],
-                            sc["pm"],
-                            sc["act"],
-                            m_in,
-                            ok_kr,
-                            ok_p,
-                            ok_v,
-                            ok_pos,
-                            ok_b,
-                            inv_freq,
-                            eye,
-                            gam,
-                            n_filled=sc.get("n_filled", 0),
-                            tok_valid=tok_valid_pop,
-                            obs_hit=ok_h,
+                    if ly.S > 0 and ly.swa_window == 0:
+                        ok_kr = apply_rope_pos(ok_p, -ok_pos.expand(b, ly.HKV, ly.C), inv_freq)
+                        tok_valid_pop = (
+                            ok_m.expand(b, ly.HKV, -1).reshape(b * ly.HKV, -1)
+                            if ((sc["act"] is not None and not bool(sc["act"].all())) or not bool(ok_m.all()))
+                            else None
                         )
-                    )
-                    states[li].copy_(m_out.view(b, ly.HKV, ly.HD, ly.HD))
-                    self._refresh_attractor_cache(sc, ly, b, inv_freq)
-            else:
+                        eye = self._diag_eye_cache.get(device)
+                        if eye is None:
+                            eye = torch.eye(ly.S, device=device, dtype=torch.bool).unsqueeze(0)
+                            self._diag_eye_cache[device] = eye
+                        m_in = (
+                            states[li].view(b * ly.HKV, ly.HD, ly.HD)
+                            if (not ly.disable_mres and states[li] is not None)
+                            else None
+                        )
+                        b_pop = ok_b if ok_b is not None else torch.zeros(b, ly.HKV, ly.C, device=device, dtype=ok_p.dtype)
+                        sc["ak"], sc["av"], sc["mass"], sc["util"], sc["pm"], sc["act"], m_out, sc["n_filled"] = (
+                            ly._consolidate_functional(
+                                sc["ak"],
+                                sc["av"],
+                                sc["mass"],
+                                sc["util"],
+                                sc["pm"],
+                                sc["act"],
+                                m_in,
+                                ok_kr,
+                                ok_p,
+                                ok_v,
+                                ok_pos,
+                                b_pop,
+                                inv_freq,
+                                eye,
+                                gam,
+                                n_filled=sc.get("n_filled", 0),
+                                tok_valid=tok_valid_pop,
+                                obs_hit=ok_h,
+                            )
+                        )
+                        if m_out is not None and states[li] is not None:
+                            states[li].copy_(m_out.view(b, ly.HKV, ly.HD, ly.HD))
+                        self._refresh_attractor_cache(sc, ly, b, inv_freq)
+            elif ly.S > 0 and ly.swa_window == 0:
                 eye = self._diag_eye_cache.get(device)
                 if eye is None:
                     eye = torch.eye(ly.S, device=device, dtype=torch.bool).unsqueeze(0)
                     self._diag_eye_cache[device] = eye
-                m_in = states[li].view(b * ly.HKV, ly.HD, ly.HD)
+                m_in = (
+                    states[li].view(b * ly.HKV, ly.HD, ly.HD)
+                    if (not ly.disable_mres and states[li] is not None)
+                    else None
+                )
+                b_in = p_b if p_b is not None else torch.zeros(b, ly.HKV, p_kp.shape[2], device=device, dtype=p_kp.dtype)
                 sc["ak"], sc["av"], sc["mass"], sc["util"], sc["pm"], sc["act"], m_out, sc["n_filled"] = (
                     ly._consolidate_functional(
                         sc["ak"],
@@ -1779,7 +1892,7 @@ class Bolt3Decoder:
                         p_kp,
                         p_v,
                         p_pos,
-                        p_b,
+                        b_in,
                         inv_freq,
                         eye,
                         gam,
@@ -1788,7 +1901,8 @@ class Bolt3Decoder:
                         obs_hit=p_hit,
                     )
                 )
-                states[li].copy_(m_out.view(b, ly.HKV, ly.HD, ly.HD))
+                if m_out is not None and states[li] is not None:
+                    states[li].copy_(m_out.view(b, ly.HKV, ly.HD, ly.HD))
                 self._refresh_attractor_cache(sc, ly, b, inv_freq)
 
             if unified:
@@ -1800,7 +1914,7 @@ class Bolt3Decoder:
                     sc["mask_buf"][:, :, :, :ns] = torch.where(sv, 0.0, float("-inf"))
                 else:
                     sc["mask_buf"][:, :, :, :ns] = 0.0
-                if sc["ak"] is not None:
+                if sc["ak"] is not None and ly.S > 0:
                     sc["buf_k"][:, :, ly.n_sinks : w0] = sc["ak_eff"]
                     sc["buf_v"][:, :, ly.n_sinks : w0] = sc["av"].view(b, ly.HKV, ly.S, ly.HD)
                     sc["mask_buf"][:, :, :, ly.n_sinks : w0] = sc["att_bias"].view(b, ly.HKV, 1, ly.S)
@@ -1959,10 +2073,12 @@ class Bolt3Decoder:
             q_p = apply_rope_cos_sin(q_r, cos, sin, ly.rope.rotary_dim)
             k_p = apply_rope_cos_sin(k_r, cos, sin, ly.rope.rotary_dim)
 
-            beta_n = torch.sigmoid(ly.beta_proj(h)).transpose(1, 2)
-            if valid_mask is not None:
-                beta_n = beta_n * valid_mask.unsqueeze(1).to(beta_n.dtype)
-            eta_n = torch.tanh(ly.eta_proj(h)).transpose(1, 2).unsqueeze(-1)
+            use_mres = (not ly.disable_mres) and (states[li] is not None)
+            if use_mres:
+                beta_n = torch.sigmoid(ly.beta_proj(h)).transpose(1, 2)
+                if valid_mask is not None:
+                    beta_n = beta_n * valid_mask.unsqueeze(1).to(beta_n.dtype)
+                eta_n = torch.tanh(ly.eta_proj(h)).transpose(1, 2).unsqueeze(-1)
             scale = ly.attn_scale
 
             l_span = ly.loc_chunks * ly.C
@@ -1970,7 +2086,9 @@ class Bolt3Decoder:
                 sc["loc_k"] = torch.zeros(b, ly.HKV, l_span, ly.HD, device=device, dtype=k_p.dtype)
                 sc["loc_v"] = torch.zeros(b, ly.HKV, l_span, ly.HD, device=device, dtype=v_n.dtype)
                 sc["loc_pos"] = torch.zeros(b, 1, l_span, device=device, dtype=torch.float32)
-                sc["loc_b"] = torch.zeros(b, ly.HKV, l_span, device=device, dtype=beta_n.dtype)
+                sc["loc_b"] = (
+                    None if ly.disable_mres else torch.zeros(b, ly.HKV, l_span, device=device, dtype=k_p.dtype)
+                )
                 sc["loc_valid"] = torch.zeros(b, 1, l_span, device=device, dtype=torch.bool)
                 sc["loc_slot_pad"] = [False] * ly.loc_chunks
                 sc["cur_slot"] = 0
@@ -1985,7 +2103,8 @@ class Bolt3Decoder:
             sc["loc_k"][:, :, s_lo:s_hi] = k_p
             sc["loc_v"][:, :, s_lo:s_hi] = v_n
             sc["loc_pos"][:, :, s_lo:s_hi] = pos_n
-            sc["loc_b"][:, :, s_lo:s_hi] = beta_n
+            if use_mres and sc.get("loc_b") is not None:
+                sc["loc_b"][:, :, s_lo:s_hi] = beta_n
             if valid_mask is not None:
                 sc["loc_valid"][:, :, s_lo:s_hi] = valid_mask.unsqueeze(1)
                 if not bool(valid_mask.all()):
@@ -2002,6 +2121,10 @@ class Bolt3Decoder:
             qi = torch.arange(t_s, device=device)[:, None]
             cur_ok = (~in_cur) | ((kj_all - cur_base) <= (len_before + qi))
             cm = cur_ok.view(1, 1, 1, t_s, l_span) & sc["loc_valid"].view(b, 1, 1, 1, l_span)
+            if ly.swa_window > 0 and not (ly.is_cold_armed and self._cold_max_for(ly) > 0):
+                q_p_grid = pos_n.view(b, 1, 1, t_s, 1)
+                k_p_grid = sc["loc_pos"].view(b, 1, 1, 1, l_span)
+                cm = cm & ((k_p_grid < float(ly.n_sinks)) | ((q_p_grid - k_p_grid) <= float(ly.swa_window)))
             has_pad = any(sc["loc_slot_pad"])
             if has_pad:
                 q_ok = valid_mask if valid_mask is not None else torch.ones(b, t_s, device=device, dtype=torch.bool)
@@ -2010,13 +2133,14 @@ class Bolt3Decoder:
             s_loc = s_loc.masked_fill(~cm, float("-inf"))
 
             sp, vp = [], []
-            if sc["sink_k"] is not None:
+            if sc["sink_k"] is not None and sc["sink_k"].shape[2] > 0:
                 s_sink = torch.matmul(qg.float(), sc["sink_k"].float().unsqueeze(2).transpose(-1, -2)) * scale
                 if sc.get("sink_valid") is not None and not bool(sc["sink_valid"].all()):
                     s_sink = s_sink.masked_fill(~sc["sink_valid"].view(b, 1, 1, 1, -1), float("-inf"))
                 sp.append(s_sink)
                 vp.append(sc["sink_v"])
-            if sc["ak"] is not None:
+            has_att = ly.S > 0 and sc["ak"] is not None
+            if has_att:
                 if sc.get("ak_eff") is None or sc.get("att_bias") is None:
                     self._refresh_attractor_cache(sc, ly, b, inv_freq)
                 s_att = (
@@ -2026,9 +2150,9 @@ class Bolt3Decoder:
                 sp.append(s_att)
                 vp.append(sc["av"].view(b, ly.HKV, ly.S, ly.HD))
 
-            sink_off = sc["sink_k"].shape[2] if sc["sink_k"] is not None else 0
-            att_slice = (sink_off, sink_off + ly.S) if sc["ak"] is not None else None
-            loc_off = sink_off + (ly.S if sc["ak"] is not None else 0)
+            sink_off = sc["sink_k"].shape[2] if (sc["sink_k"] is not None and sc["sink_k"].shape[2] > 0) else 0
+            att_slice = (sink_off, sink_off + ly.S) if has_att else None
+            loc_off = sink_off + (ly.S if has_att else 0)
             loc_slice = (loc_off, loc_off + l_span)
             sp.append(s_loc)
             vp.append(sc["loc_v"])
@@ -2050,17 +2174,18 @@ class Bolt3Decoder:
                 t2_kmax=sc.get("t2_kmax"),
             )
 
-            need_acc_len = ly.S + l_span
-            if sc.get("util_acc") is None or sc["util_acc"].shape[0] != b * ly.HKV or sc["util_acc"].shape[1] < need_acc_len:
-                sc["util_acc"] = torch.zeros(b * ly.HKV, need_acc_len, device=device, dtype=torch.float32)
-            if att_p is not None and ly.S_hh > 0:
-                sc["util_acc"][:, : ly.S].add_(att_p.mean(dim=2).sum(dim=2).reshape(b * ly.HKV, ly.S))
-            if loc_p is not None:
-                sc["util_acc"][:, ly.S : ly.S + l_span].add_(loc_p.mean(dim=2).sum(dim=2).reshape(b * ly.HKV, l_span))
-            if cold_delta is not None and sc.get("cold_hit") is not None:
-                sc["cold_hit"].add_(cold_delta)
+            if ly.swa_window == 0:
+                need_acc_len = ly.S + l_span
+                if sc.get("util_acc") is None or sc["util_acc"].shape[0] != b * ly.HKV or sc["util_acc"].shape[1] < need_acc_len:
+                    sc["util_acc"] = torch.zeros(b * ly.HKV, need_acc_len, device=device, dtype=torch.float32)
+                if att_p is not None and ly.S_hh > 0:
+                    sc["util_acc"][:, : ly.S].add_(att_p.mean(dim=2).sum(dim=2).reshape(b * ly.HKV, ly.S))
+                if loc_p is not None:
+                    sc["util_acc"][:, ly.S : ly.S + l_span].add_(loc_p.mean(dim=2).sum(dim=2).reshape(b * ly.HKV, l_span))
+                if cold_delta is not None and sc.get("cold_hit") is not None:
+                    sc["cold_hit"].add_(cold_delta)
 
-            if states[li] is not None:
+            if use_mres:
                 y = y + ly.read_mres(q_r, states[li], eta_n).to(y.dtype)
 
             out_blk = y.transpose(1, 2).reshape(b, t_s, ly.H * ly.HD)
@@ -2137,6 +2262,14 @@ class Bolt3Decoder:
             return False
         if not (self._all_fast_step and len(kv_caches) == len(self.model.blocks)):
             return False
+        if self._first_bolt3 is not None and any(
+            (blk.attn.S != self._first_bolt3.S)
+            or (blk.attn.loc_chunks != self._first_bolt3.loc_chunks)
+            or (blk.attn.n_sinks != self._first_bolt3.n_sinks)
+            for li in self._b3_indices
+            for blk in [self.model.blocks[li]]
+        ):
+            return False
         if any(
             isinstance(blk.attn, Bolt3Attn)
             and (
@@ -2151,7 +2284,7 @@ class Bolt3Decoder:
             return True
         if b > 64:
             return False
-        key = (b, str(tokens.device), dtype, cold_caps)
+        key = (b, str(tokens.device), dtype, cold_caps, self._layout_sig())
         if key in self._graph_runners:
             return True
         try:
@@ -2165,10 +2298,17 @@ class Bolt3Decoder:
         except Exception:
             return False
 
+    def _layout_sig(self) -> tuple:
+        return tuple(
+            (ly.S, ly.loc_chunks, ly.swa_window, ly.disable_mres, ly.n_sinks)
+            for li in self._b3_indices
+            for ly in [self.model.blocks[li].attn]
+        )
+
     def _get_graph_runner(
         self, b: int, device: torch.device, dtype: torch.dtype, cold_caps: tuple[int, ...]
     ) -> _Bolt3GraphRunner:
-        key = (b, str(device), dtype, cold_caps)
+        key = (b, str(device), dtype, cold_caps, self._layout_sig())
         runner = self._graph_runners.get(key)
         if runner is None:
             dropped = False
@@ -2230,8 +2370,11 @@ class Bolt3Decoder:
             ):
                 continue
             dec._sync_unified_bufs(sc, ly, b, device, dt)
-            if runner.states[li] is not states[li]:
-                runner.states[li].copy_(states[li])
+            if runner.states[li] is not None and runner.states[li] is not states[li]:
+                if states[li] is not None:
+                    runner.states[li].copy_(states[li])
+                else:
+                    runner.states[li].zero_()
                 states[li] = runner.states[li]
             if runner.buf_k[li] is not sc["buf_k"]:
                 runner.buf_k[li].copy_(sc["buf_k"])
@@ -2245,8 +2388,12 @@ class Bolt3Decoder:
                 sc["util_acc"] = runner.util_acc[li]
             if runner.loc_pos[li] is not sc["loc_pos"]:
                 runner.loc_pos[li].copy_(sc["loc_pos"])
-                runner.loc_b[li].copy_(sc["loc_b"])
                 sc["loc_pos"] = runner.loc_pos[li]
+            if runner.loc_b[li] is not None and runner.loc_b[li] is not sc["loc_b"]:
+                if sc.get("loc_b") is not None:
+                    runner.loc_b[li].copy_(sc["loc_b"])
+                else:
+                    runner.loc_b[li].zero_()
                 sc["loc_b"] = runner.loc_b[li]
 
             w0 = ly.n_sinks + ly.S

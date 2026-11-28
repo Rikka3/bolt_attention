@@ -928,6 +928,134 @@ def test_tier2_vsa_paging_and_serve_cli():
             torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
+def test_swa_and_disable_mres_parity():
+    """Verify `disable_mres=True` and `swa_window > 0` (`Quest-on-SWA` + Tier-2) match exact SWA & forward/decode."""
+    import tempfile
+    import torch.nn.functional as F
+    from .attention import configure_bolt3_eval
+
+    torch.manual_seed(77)
+    dev = _device()
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32 if dev.type == "cuda" else None
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        cfg = dict(
+            vocab_size=256,
+            dim=64,
+            intermediate=128,
+            num_layers=2,
+            num_heads=4,
+            num_kv_heads=2,
+            max_T=512,
+            bolt3_C=16,
+            bolt3_S=8,
+            bolt3_n_sinks=4,
+            bolt3_cold_layers=[1],
+            bolt3_max_cold_blocks=2,
+            layer_types=["bolt3", "bolt3"],
+            eps=1e-6,
+            qk_norm=True,
+            rope_theta=10000.0,
+        )
+        m = Bolt3LM(**cfg).to(dev).float().eval()
+        x = torch.randint(0, 256, (1, 128), device=dev)
+
+        # 1. `disable_mres=True` + larger `loc_chunks=6` parity (`forward` vs `Bolt3Decoder`)
+        configure_bolt3_eval(m, disable_mres=True, loc_chunks=6)
+        dec_nm = Bolt3Decoder(m, use_cuda_graph=False)
+        flat_nm, _ = Bolt3Decoder.state_bytes(m)
+        with torch.no_grad():
+            h_fwd = m(x)
+            h_pre, sc, kv = dec_nm.prefill(x[:, :80])
+            outs = [h_pre]
+            for p in range(80, 128):
+                ht, sc, kv = dec_nm.step(x[:, p : p + 1], p, sc, kv)
+                outs.append(ht)
+            diff_nm = float((h_fwd - torch.cat(outs, dim=1)).abs().max().item())
+        dec_nm.close()
+        assert all(s is None for s in sc), "Expected states[li] is None when disable_mres=True"
+        assert diff_nm < 1e-5, f"disable_mres parity failed: {diff_nm}"
+
+        # 2. `swa_window=48` (`Quest-on-SWA` + Cold[2] + Tier-2 topk=2) CPU & Disk parity
+        configure_bolt3_eval(m, swa_window=48)
+        with tempfile.TemporaryDirectory() as tdir:
+            d_cpu = Bolt3Decoder(m, tier2_topk=2, use_cuda_graph=False)
+            d_dsk = Bolt3Decoder(m, tier2_topk=2, tier2_dir=tdir, use_cuda_graph=False)
+            with torch.no_grad():
+                h_fwd_swa = m(x)
+                h_cp, s_c, kv_c = d_cpu.prefill(x[:, :90])
+                h_dp, s_d, kv_d = d_dsk.prefill(x[:, :90])
+                oc, od = [h_cp], [h_dp]
+                for p in range(90, 128):
+                    hc, s_c, kv_c = d_cpu.step(x[:, p : p + 1], p, s_c, kv_c)
+                    hd, s_d, kv_d = d_dsk.step(x[:, p : p + 1], p, s_d, kv_d)
+                    oc.append(hc)
+                    od.append(hd)
+                tc = torch.cat(oc, dim=1)
+                td = torch.cat(od, dim=1)
+                diff_cpu_disk = float((tc - td).abs().max().item())
+                d_dsk.reset_state(s_d, kv_d)
+            d_cpu.close()
+            d_dsk.close()
+            assert diff_cpu_disk < 1e-6, f"Quest-on-SWA Tier-2 CPU vs disk diff={diff_cpu_disk}"
+
+            # Without Tier-2 (`tier2_topk=0`): forward() vs Bolt3Decoder exact parity
+            d_not2 = Bolt3Decoder(m, tier2_topk=0, use_cuda_graph=False)
+            with torch.no_grad():
+                hp, sn, kvn = d_not2.prefill(x[:, :90])
+                on = [hp]
+                for p in range(90, 128):
+                    ht, sn, kvn = d_not2.step(x[:, p : p + 1], p, sn, kvn)
+                    on.append(ht)
+                diff_swa = float((h_fwd_swa - torch.cat(on, dim=1)).abs().max().item())
+            d_not2.close()
+            assert diff_swa < 1e-5, f"Quest-on-SWA forward vs decoder diff={diff_swa}"
+
+        # 3. Verify non-cold SWA exact causal mask (`k < 4 or q - k <= 48`) vs standalone SDPA
+        configure_bolt3_eval(m, swa_window=48, max_cold_blocks=0)
+        ly0 = m.blocks[0].attn
+        with torch.no_grad():
+            xt = torch.randn(1, 96, 64, device=dev)
+            y_b3 = ly0(xt)
+            q, k, v, _ = ly0.head_qkv_gate(xt)
+            q, k = ly0.rope(q), ly0.rope(k)
+            pos = torch.arange(96, device=dev)
+            cm = (pos[None, :] <= pos[:, None]) & ((pos[None, :] < 4) | ((pos[:, None] - pos[None, :]) <= 48))
+            y_ref = F.scaled_dot_product_attention(q, k, v, attn_mask=cm[None, None], scale=ly0.attn_scale, enable_gqa=(ly0.G > 1))
+            y_ref = ly0.o_proj(y_ref.transpose(1, 2).reshape(1, 96, 64))
+            diff_ref = float((y_b3 - y_ref).abs().max().item())
+        assert diff_ref < 1e-5, f"SWA standalone ref mismatch: {diff_ref}"
+
+        # 4. CUDA Graph BF16 parity on SWA + Cold + Tier-2 transition
+        bf16_msg = "cpu"
+        if dev.type == "cuda":
+            configure_bolt3_eval(m, max_cold_blocks=2, swa_window=48)
+            m_bf = m.to(torch.bfloat16).eval()
+            dg = Bolt3Decoder(m_bf, tier2_topk=2, use_cuda_graph=True)
+            de = Bolt3Decoder(m_bf, tier2_topk=2, use_cuda_graph=False)
+            with torch.no_grad():
+                xg = torch.randint(0, 256, (1, 128), device=dev)
+                hg, sg, kvg = dg.prefill(xg[:, :16])
+                he, se, kve = de.prefill(xg[:, :16])
+                og, oe = [hg], [he]
+                for p in range(16, 128):
+                    hg, sg, kvg = dg.step(xg[:, p : p + 1], p, sg, kvg)
+                    he, se, kve = de.step(xg[:, p : p + 1], p, se, kve)
+                    og.append(hg)
+                    oe.append(he)
+                rel_bf = float(((torch.cat(og, 1) - torch.cat(oe, 1)).abs() / torch.cat(oe, 1).abs().clamp_min(1.0)).max().item())
+            dg.close()
+            de.close()
+            assert rel_bf < 5e-2 and kvg[1]["t2_kmin"] is not None, f"SWA CUDA Graph->Tier2 err={rel_bf}"
+            bf16_msg = f"rel={rel_bf:.2e}"
+
+        print(f"[swa & disable_mres]       nm={diff_nm:.2e}  swa={diff_swa:.2e}  ref={diff_ref:.2e}  t2={diff_cpu_disk:.2e}  bf16={bf16_msg}  bytes={flat_nm}")
+    finally:
+        if old_tf32 is not None:
+            torch.backends.cuda.matmul.allow_tf32 = old_tf32
+
+
 def run_all():
     print(f"Running Bolt-3 test suite on {_device()}...")
     test_forward_decode_parity()
@@ -940,6 +1068,7 @@ def run_all():
     test_qwen3_5_hybrid_gdn_and_packed_gate_parity()
     test_gemma3_hybrid_norms_rope_and_gelu_parity()
     test_tier2_vsa_paging_and_serve_cli()
+    test_swa_and_disable_mres_parity()
     print("ALL BOLT-3 TESTS PASSED")
 
 
