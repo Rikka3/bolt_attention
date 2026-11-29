@@ -54,15 +54,27 @@ Measured on RTX PRO 6000 under paired prompts, seeds, `eval_bs=64`, `top_k=0`, `
 | **7-Task Mean** | `69.50%` | **`69.57%`** | **`+0.07%`** overall (all `p >= 0.125`) |
 | **TruthfulQA `mc1 / mc2`** (`n=817`) | `72.22% / 34.39%` | **`71.73% / 34.15%`** | UK AISI Inspect (`p=0.125 / 0.791`, `0` fmt err) |
 | **Paired 4-Needle NIAH (`4k/16k/32k/64k`)** | `4/4 / 4/4 / 4/4 / 4/4` | **`4/4 / 4/4 / 4/4 / 2/4`** | `100%` through `32k`; multi-seed `64k_32k`: **`75.0%` (`18/24`)**, `128k_32k`: **`62.5%` (`15/24`)** |
-| **Tier-2 `.vsa` NIAH (`--tier2`, `topk=8`)** | `—` | **`100%` (`24/24`) @ `64k` & `128k`** | Both `OptB_Full` & `OptB_NoMres_R6` hit `24/24` (vs `Quest_SWA_W896`: `8/24` @ 64k, `9/24` @ 128k); `~22–23 tok/s`, host `~380 MB` @ 64k / `~1,148 MB` @ 128k |
+| **Tier-2 `.vsa` NIAH (`--tier2`, `topk=8`)** | `—` | **`100%` (`24/24 [86.2–100%]`) @ `64k` & `128k`** | Both `OptB_Full` & `OptB_NoMres_R6` hit `24/24` (vs plain-HF `Donor_SWA_W896+Cold`: `8/24`, `p=3e-5` @ 64k; `9/24`, `p=6e-5` @ 128k); `16k_wt_4k` (`n=24`): `11/24` vs Donor `11/24` (`n=12`: `9/12` vs `4/12`); `~22–23 tok/s`, host `~380 MB` @ 64k / `~1,148 MB` @ 128k |
 | **1-Needle Passkey (`4k / 16k / 32k`)** | `100% / 100% / 100%` | **`83.3% / 100% / 100%`** | `5.4x` lower peak batch VRAM (`+9,510` vs `+51,768 MB` @32k) |
-| **Decode Speed @64k** | `38.9 tok/s` | **`49.3 tok/s`** | **`1.27x` faster** (`1.92x` @ 2k: `73.2 vs 38.2 tok/s`) |
-| **Live State RAM @64k** | `2,097.12 MB` | **`873.38 MB`** | **`-58.4%` RAM** (flat ceiling past `32k`) |
+| **Decode Speed @64k** | `38.9 tok/s` | **`49.3 tok/s`** | **`1.27x` faster** pure neural (`1.92x` @ 2k: `73.2 vs 38.2`); `--tier2` CPU/Disk: `21.9 / 21.6 tok/s` (`20.9 / 18.9` @ 128k) |
+| **Live State RAM @64k** | `2,097.12 MB` | **`873.38 MB`** | **`-58.4%` GPU RAM** (`O(1)` neural flat >`32k`; `--tier2` keeps `576–749 MB` GPU + `O(N)` `380–1,148 MB` host/disk) |
 | **Cartridge Recall (`.vsa`)** | — | **`100.0% (4/4)`** | Avg route `33.64 ms`, erase residual `0.0` (`hubcheck`: `3/3`) |
 
-> **Equal-Byte SWA & Tier-2 Controls (WikiText-103 KL, `900` KV-equiv/layer = `3.516 MB/layer`):** Re-spending `M_res`'s FP32 bytes on two extra local ring chunks (**`OptB_NoMres_R6`**, recommended inference layout) scores **`0.0539`** (`16k`) / **`0.1006`** (`64k`), beating equal-byte `SWA_W896+Cold` (`0.0623` / `0.1138`, **`-13.5%` / `-11.6%`**) across all 5 tested budgets (`R3`–`R7`, `-10.4%` to `-13.5%`), while `PureO1_NoMres_R6` (`0.0913` / `0.1445`, strictly `O(1)` at `77.3 MB`) beats equal-byte `SWA_W896` (`0.1070` / `0.1620`, **`-14.7%` / `-10.8%`**). By contrast, `OptB_Full` with `M_res` active (`0.0660` / `0.1276`) trails `SWA_W896+Cold`, confirming `M_res` should be reserved for `.vsa` cartridges rather than LM quality. With optional `--tier2` (`topk=8`, bounded GPU state + linear host/disk overflow), **`OptB_NoMres_R6`** matches `OptB_Full` at **`24/24` (`100%`)** on `64k` and `128k` NIAH and reaches **`86.0%`** on `GSM8K@8192`—outperforming equal-byte `Quest_SWA_W896 + Tier-2` (`8/24` @ 64k, `9/24` @ 128k, `4/12` on `16k_wt_4k`, `81.5%` GSM8K) at matching GPU memory and decode speed (`~22–23 tok/s` @ 64k–128k).
+> **Component Ablation & Plain-HF Donor Baseline (`16` WikiText-103 `16k` docs + `4` `64k` docs, Wilson 95% CIs):**
 >
-> **GSM8K Thinking Cap (`2048` vs `8192`):** Under `gsm_max_new=2048`, both `Qwen/Qwen3.5-4B` Donor (`49.50%`, `100/200` truncated) and Bolt-3.1 (`46.50%`, `107/200` truncated, `p=0.461`) were bottlenecked by the `2048`-token reasoning cap (`med_len=2048`). Re-evaluated at `gsm_max_new=8192` on `bolt3.1-qwen3.5-4b.pth`, `OptB_Full` achieves **`83.50% ± 5.14%` (`167/200`, `trunc=32/200`, `med_len=2179`)** and the recommended **`OptB_NoMres_R6`** layout achieves **`86.0%`** vs paired HF Donor **`80.50% ± 5.49%` (`161/200`, `trunc=36/200`, `med_len=2058`)** (`p=0.4408` for `OptB_Full`), lifting the 7-task mean to **`69.57%`** (`OptB_Full`) vs Donor `69.50%`.
+> | Configuration | `16k` KL `[95% boot]` (`n=16`) | `64k` KL (`n=4`) | `16k_wt_4k` NIAH | `64k` NIAH (`n=24`) | `128k` NIAH (`n=24`) | Notes |
+> |---|---:|---:|---:|---:|---:|---|
+> | `Window only` (`NoSinks W=512`) | `1.3859 [1.341, 1.433]` | `1.9691` | `0/12` (`0.0%`) | — | — | Sink collapse without first-4 pins |
+> | `+Sinks` (`SWA W=512+4`) | `0.1705 [0.156, 0.186]` | `0.2280` | `0/12` (`0.0%`) | — | — | Local window only (`-87.7%` KL vs no sinks) |
+> | `+Attractors` (`PureO1 NoMres R6`) | `0.1033 [0.093, 0.115]` | `0.1445` | `0/24` (`0.0%`) | `5/24` (`20.8% [9.2–40.5%]`) | — | Strictly `O(1)` (`169 MiB` @64k), beats `SWA_W896` `0.1192` (`-0.0159`) |
+> | `+M_res` (`PureO1 Full`) | `0.1279 [0.116, 0.141]` | `0.1843` | `0/24` (`0.0%`) | `11/24` (`45.8% [27.9–64.9%]`) | — | Cartridge trace `0.0` erase; trades `+2C` ring budget for `M_res` |
+> | `+Cold no Tier-2` (`OptB Full` / `NoMres R6`) | `0.0750` / **`0.0622`** | `0.1276` / **`0.1006`** | `4/12` / `2/12` | `18/24` (`75.0% [55.1–88.0%]`) | `15/24` / — | Pure neural cap flat past `32k` (`873 MB`, `49–53 tok/s`) |
+> | `+Tier-2` (`OptB Full` / `NoMres R6`) | `0.0750` / **`0.0622`** | `0.1276` / **`0.1006`** | `11/24` / `10/24` (`n=12`: `9/12` / `5/12`) | **`24/24`** (`100% [86.2–100%]`) | **`24/24`** (`100% [86.2–100%]`) | `GSM8K@8192`: `83.5%` (`Full`) / **`86.0%`** (`NoMres R6`) |
+> | **Plain HF Donor** (`SWA W=896+Cold+T2`) | `0.0705 [0.063, 0.079]` | `0.1136` | `11/24` (`45.8%`, `n=12`: `4/12`) | `8/24` (`33.3%`, `p=3e-5`) | `9/24` (`37.5%`, `p=6e-5`) | Identical to student-weight `Quest-SWA` on both KL and NIAH |
+>
+> **Equal-Byte SWA & Tier-2 Controls:** Across 16 independent `16k` docs (`900` KV-equiv/layer = `3.516 MB/layer`), **`OptB_NoMres_R6`** (recommended inference layout) scores **`0.0622`** (`64k`: **`0.1006`**) vs equal-byte plain HF `Donor_SWA_W896+Cold` **`0.0705`** (`64k`: `0.1136`, paired 16-doc diff `-0.0083 [-0.0100, -0.0066]`; `4-doc` `R3–R7` sweep `-10.4%` to `-13.5%`). With optional `--tier2` (`topk=8`), both `OptB_Full` and `OptB_NoMres_R6` reach **`24/24` (`100%`)** on `64k`/`128k` NIAH vs plain HF Donor `8/24` & `9/24` (`p <= 6.1e-5`), while on `16k_wt_4k` (`4k` cold) expanding from `n=12` to `n=24` puts all four Tier-2 systems at `41.7–45.8%` parity (`p=1.0`). Reproduce all CIs and tables via [`build_tables.py`](https://huggingface.co/rikkathree/bolt-qwen3.5-4b/blob/main/build_tables.py) over [`plan_v2_results.json`](https://huggingface.co/rikkathree/bolt-qwen3.5-4b/blob/main/plan_v2_results.json).
+>
+> **GSM8K Thinking Cap (`2048` vs `8192`):** Under `gsm_max_new=2048`, both `Qwen/Qwen3.5-4B` Donor (`49.50%`, `100/200` truncated) and Bolt-3.1 (`46.50%`, `107/200` truncated, `p=0.461`) were bottlenecked by the `2048`-token reasoning cap (`med_len=2048`). Re-evaluated at `gsm_max_new=8192` on `bolt3.1-qwen3.5-4b.pth`, `OptB_Full` achieves **`83.50% ± 5.14%` (`167/200`, `trunc=32/200`, `med_len=2179`)** and **`OptB_NoMres_R6`** achieves **`86.00% ± 4.81%` (`172/200`, `trunc=25/200`, `med_len=1827`)** vs paired HF Donor **`80.50% ± 5.49%` (`161/200`, `trunc=36/200`, `med_len=2058`)** (`p=0.4408` / `p=0.0895`).
 
 ---
 
@@ -118,12 +130,14 @@ python -m bolt3 serve --ckpt checkpoints/bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwe
 
 ## Builds On
 
-Bolt-3 / Bolt-3.1 composes established streaming, KV-merging, delta-rule, and pretrained attention-retrofit mechanisms:
+Bolt-3 / Bolt-3.1 composes established streaming, KV-merging, delta-rule, min/max block-digest paging, and pretrained attention-retrofit mechanisms (primary-source comparison against 14 papers in [`RELATED_WORK.md`](https://huggingface.co/rikkathree/bolt-qwen3.5-4b/blob/main/RELATED_WORK.md)):
 - **Streaming & Attention Sinks:** StreamingLLM
-- **KV Merging, Eviction & Interval-Bounded Paging:** H2O, ToMe, ZSMerge / SELKV, Quest
-- **Linear / Delta-Rule Recurrent Memory:** DeltaNet, GatedDeltaNet, Infini-attention, LoLA, Based
-- **Evicted-Mass Supervision & Overflow Hierarchy:** Tensor Cache, IndexMem
-- **Attention-to-Recurrent Retrofits:** LoLCATs, Jet-Nemotron, Opal
+- **KV Merging & Log-Count Compensation:** H2O, ToMe, ZSMerge, SelKV (`2607.16213`), Folding Attention Biases (`2610.36520`)
+- **Interval-Bounded Offload & Paging:** ArkVale (NeurIPS 2024), Quest (`2406.10774`), ShadowKV (`2410.21465`), InfiniGen (`2406.19707`)
+- **Linear / Delta-Rule & Hybrid Retrofits:** DeltaNet / GatedDeltaNet, Infini-attention, LoLA (`2505.23666`), Zebra-Llama (`2505.17272`), Retrieval-Aware Distillation (`2602.11374`), TPTT (`2506.17671`), LoLCATs, Based, Titans (`2501.00663`)
+- **Evicted-Mass Supervision & Overflow Hierarchy:** Tensor Cache (`2605.22884`), IndexMem (`2605.25475`)
+
+> **Verified Novelty Scope:** Individual sub-components have direct prior precedent (`ArkVale` bounded GPU pages + `[min_k, max_k]` bounding-cuboid digests + CPU/disk overflow on unmodified Softmax; `SelKV`/`FoldingBias` log-count logit compensation; `Tensor Cache`/`IndexMem` outer-product write-on-evict + evicted-mass supervision; `LoLA` hybrid/sparse caching). **To our knowledge**, no single prior retrofit combines native `GatedDeltaNet` preservation + online tri-partitioned cosine-merge attractors (`kappa*log(mass)`) + Gershgorin `M_res` (`L_mem` & `0.0`-residual `forget()` cartridges) + sparse Option-B cold-armed layers with `(kmin, kmax)` Tier-2 CPU/disk `.vsa` paging.
 
 ---
 

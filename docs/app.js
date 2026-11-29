@@ -90,9 +90,9 @@
       donor: "Qwen/Qwen3.5-4B",
       ckpt: "bolt3.1-qwen3.5-4b.pth",
       stats: [
-        ["75% -> 100%", "4-Needle NIAH (64k / 128k)", "Neural: 18/24 & 15/24 • --tier2: 24/24 (100%) @ 64k & 128k"],
-        ["88.0% / 83.5%", "IFEval / GSM8K @ 8192", "Donor: 87.5% / 80.5% • 7-Task Mean 69.57% vs 69.50%"],
-        ["-58.4%", "State RAM @ 64k (Flat >32k)", "873 MB vs 2,097 MB Donor (1.27x tok/s)"],
+        ["75% -> 100%", "4-Needle NIAH (64k / 128k)", "Neural: 18/24 & 15/24 • --tier2 (21 tok/s + Host): 24/24 vs Donor SWA 8/24 & 9/24"],
+        ["88.0% / 83.5%", "IFEval / GSM8K @ 8192", "Donor: 87.5% / 80.5% • OptB_NoMres_R6: 86.0% (0.0622 KL)"],
+        ["-58.4%", "Pure Neural RAM @ 64k (O(1) >32k)", "873 MB vs 2,097 MB Donor (1.27x tok/s); Tier-2 adds O(N) Host/Disk"],
         ["1.005×", "Val PPL vs Donor (KL 0.0080)", "Top1 97.75% + TruthfulQA mc1 71.73% / mc2 34.15%"]
       ],
       layersTitle: "Inspect All 32 Layers of <code>bolt3.1-qwen3.5-4b.pth</code>",
@@ -101,7 +101,7 @@
       layers: LAYER_SCAN_QWEN35,
       benchTitle: "Verified Against <code>Qwen/Qwen3.5-4B</code> on RTX PRO 6000",
       benchSub: "Mistral Flame = Bolt-3.1 Option-B • Blue = Qwen/Qwen3.5-4B Donor (HF eager GDN fallback; GSM8K @ max_new=8192; all p >= 0.125)",
-      niahHtml: "<strong>Multi-Needle NIAH, Tier-2 <code>.vsa</code> Overflow, GSM8K @ 8192 &amp; TruthfulQA (<code>Qwen/Qwen3.5-4B</code> Bolt-3.1):</strong> Uncapped <code>GSM8K (max_new=8192)</code> hits <strong>83.50% (167/200)</strong> vs Donor <code>80.50% (161/200)</code> (<code>p = 0.441</code>, lifting 7-task mean to <strong>69.57% vs 69.50%</strong>). Paired 4-Needle NIAH hits <strong>4/4 (100%) at <code>4k, 16k, 32k</code></strong> and <code>2/4</code> at <code>64k</code>; multi-seed pure neural reaches <strong>75.0% (18/24) @ <code>64k</code></strong> and <strong>62.5% (15/24) @ <code>128k</code></strong> (<code>d=0.10</code> up from <code>0/8</code> to <code>2/8</code>). With optional <code>--tier2</code> (<code>topk=8</code>), NIAH climbs to <strong>100.0% (24/24) at both <code>64k</code> and <code>128k</code></strong> and lifts WikiText <code>16k_wt_4k</code> from <code>4/12</code> to <strong>75.0% (9/12)</strong> identically across CPU RAM &amp; Disk <code>.vsa</code> (<code>0</code> leftover files, <code>15.62s</code> live <code>serve --tier2</code>). Beats equal-budget <code>SWA_W640+Cold</code> across <code>16k/64k</code> WikiText KL (<code>0.0660/0.1272</code> vs <code>0.0798/0.1464</code>), matches Donor TruthfulQA (<strong>71.73% mc1 / 34.15% mc2</strong>, <code>p >= 0.125</code>), and achieves <strong>100% (4/4) Disk <code>.vsa</code> Cartridge Recall</strong>.",
+      niahHtml: "<strong>Multi-Needle NIAH, Tier-2 <code>.vsa</code> Overflow, GSM8K @ 8192 &amp; Equal-Byte Baseline (<code>Qwen/Qwen3.5-4B</code> Bolt-3.1):</strong> Uncapped <code>GSM8K (max_new=8192)</code> hits <strong>83.50% (167/200)</strong> with <code>M_res</code> and <strong>86.00% (172/200, trunc=25)</strong> with <code>OptB_NoMres_R6</code> vs Donor <code>80.50% (161/200)</code> (<code>p=0.090</code>). Without Tier-2, neural GPU state stays strictly <code>O(1)</code> past <code>32k</code> (<code>873.38 MB</code>, <code>49.3 tok/s @ 64k</code>), hitting <code>18/24</code> (<code>75.0% [55.1–88.0%]</code>) @ <code>64k</code> and <code>15/24</code> (<code>62.5%</code>) @ <code>128k</code>. With optional <code>--tier2</code> (bounded GPU + linear <code>379–1,148 MB</code> host/disk payload, <code>19–23 tok/s</code>), both <code>OptB_Full</code> and <code>OptB_NoMres_R6</code> hit <strong>100% (24/24 [86.2–100%]) @ <code>64k</code> &amp; <code>128k</code></strong> vs plain-HF <code>Donor_SWA_W896+Cold+T2</code> <strong>33.3% (8/24, p=3e-5)</strong> and <strong>37.5% (9/24, p=6e-5)</strong> (on <code>16k_wt_4k</code> <code>cold=4k</code>, <code>n=24</code> ties at <code>10–11/24</code> vs <code>n=12</code> <code>9/12 vs 4/12</code>). <code>OptB_NoMres_R6</code> beats plain-HF <code>Donor_SWA_W896+Cold</code> across 16-doc <code>16k</code> KL (<code>0.0622 vs 0.0705</code>, diff <code>-0.0083 [-0.0100, -0.0066]</code>) and <code>64k</code> KL (<code>0.1006 vs 0.1136</code>); TruthfulQA ties Donor (<code>71.73% mc1 / 34.15% mc2</code>) and <code>Bolt3MemoryBank</code> scores <strong>100% (4/4) Disk <code>.vsa</code> Recall</strong> with <code>0.0</code> erase residual.",
       maxY: 2250,
       maxLabel: "2.1G",
       tasks: [
@@ -290,8 +290,8 @@
   const STAGE_META = [
     { name: "01 / O(N) Softmax Bottleneck", geom: "Full Softmax KV • Linear RAM Growth", memOptB: "Donor @64k: 2.1G–9.2G", memFull: "Donor @64k: 2.1G–9.2G" },
     { name: "02 / Sink + 4C Unified Ring", geom: "n_sinks=4 • 4C=512 Ring • CUDA Graph", memOptB: "Unified in-place buf_k", memFull: "Unified in-place buf_k" },
-    { name: "03 / Tri-Partition Attractors", geom: "S=128 (48 HH + 48 Land + 32 Proto)", memOptB: "-31–36% KL vs TrueNoAtt", memFull: "-31–36% KL vs TrueNoAtt" },
-    { name: "04 / Gershgorin M_res + L_mem", geom: "Matrix [HKV, HD, HD] float32", memOptB: "Trained via L_mem loss", memFull: "Trained via L_mem loss" },
+    { name: "03 / Tri-Partition Attractors", geom: "S=128 (64 HH + 48 Land + 16 Proto)", memOptB: "-25.0% / -39.4% 16k KL vs W512", memFull: "-25.0% / -39.4% 16k KL vs W512" },
+    { name: "04 / Gershgorin M_res (Cartridges)", geom: "Matrix [HKV, HD, HD] float32", memOptB: "0.0 erase (.vsa) | NoMres R6: -0.0121 KL", memFull: "0.0 erase (.vsa) | NoMres R6: -0.0121 KL" },
     { name: "05 / Option-B Cold Layers", geom: "Sparse Cold [11,19,27] • max=256", memOptB: "873 MB @64k (-58.4%)", memFull: "~150 MB flat all contexts" },
     { name: "06 / Disk .vsa + Exact Forget", geom: "Cosine router (33.6 ms) • Linear delta", memOptB: "4/4 recall • 0.0 erase err", memFull: "4/4 recall • 0.0 erase err" }
   ];
