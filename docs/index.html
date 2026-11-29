@@ -327,7 +327,7 @@ python -m bolt3 serve --ckpt bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --po
     <span>BOLT-3 ATTENTION &bull; PURE PYTORCH BOUNDED-STATE RETROFIT</span>
     <div class="footer-right">
       <span id="footer-links">GITHUB: Rikka3/bolt_attention (bolt3) &bull; HF: rikkathree/bolt-qwen3.5-4b &amp; bolt-qwen3-4b</span>
-      <button type="button" class="changelog-btn" id="changelog-btn" aria-haspopup="dialog" aria-controls="changelog-modal">Changelog (Bolt-2 &rarr; 3.1)</button>
+      <button type="button" class="changelog-btn" id="changelog-btn" aria-haspopup="dialog" aria-controls="changelog-modal">Changelog (Bolt-2 &rarr; 3.1 v2)</button>
     </div>
   </footer>
 
@@ -341,13 +341,28 @@ python -m bolt3 serve --ckpt bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --po
       <div class="cl-body">
         <section class="cl-era">
           <div class="cl-era-hdr">
+            <span class="cl-era-tag">BOLT-3.1 V2 &bull; EQUAL-BYTE BASELINES &amp; COMPONENT ABLATIONS</span>
+            <span class="cl-era-date">2026-11-29 &bull; e0aab3a..a2b61ef &bull; NoMres_R6 + Donor-SWA</span>
+          </div>
+          <h4>Runtime Layout Sweeps, Plain-HF Donor Controls, &amp; Primary Literature Audit</h4>
+          <ul class="cl-list">
+            <li>Added runtime evaluation controls (<code>disable_mres</code>, <code>swa_window</code>, <code>Bolt3Attn.set_eval_layout</code>, <code>configure_bolt3_eval</code>) in <code>bolt3/attention.py</code> with <code>test_swa_and_disable_mres_parity</code> (CPU/CUDA verified).</li>
+            <li>Demonstrated <strong><code>M_res</code> belongs to external <code>.vsa</code> cartridges (`0.0` erase)</strong>: reassigning its <code>1.0 MiB/L</code> budget into two local chunks (<strong><code>OptB_NoMres_R6</code></strong>, identical GPU bytes) cuts <code>16-doc 16k</code> KL to <strong><code>0.0622</code></strong> (<code>64k: 0.1006</code>), beats equal-byte plain HF <code>Donor_SWA_W896+Cold</code> (<code>0.0705</code>, diff <code>-0.0083 [-0.0100, -0.0066]</code>), matches <strong><code>24/24 (100%)</code></strong> Tier-2 NIAH @ <code>64k</code> &amp; <code>128k</code>, and lifts <code>GSM8K @ 8192</code> to <strong><code>86.00%</code></strong> (<code>172/200</code>, <code>trunc=25</code>, <code>med=1827</code>).</li>
+            <li>Evaluated unmodified plain HF <code>Qwen/Qwen3.5-4B</code> Donor under equal-byte <code>SWA_W896+Cold + Tier-2</code>: ties at <code>n=24</code> on <code>16k_wt_4k</code> (<code>11/24</code> vs <code>11/24</code>/<code>10/24</code>, <code>p=1.0</code>), but falls to <code>8/24 (33.3%)</code> @ <code>64k</code> (<code>p=3e-5</code>) and <code>9/24 (37.5%)</code> @ <code>128k</code> (<code>p=6e-5</code>) vs Bolt-3.1 <code>24/24 (100%)</code>.</li>
+            <li>Completed the 6-row component ablation across <code>16</code> WikiText-103 <code>16k</code> docs + <code>64k</code>/<code>128k</code> NIAH with Wilson/bootstrap 95% CIs (<code>results/build_tables.py</code>) and audited 14 prior papers from full arXiv/NeurIPS texts (<code>RELATED_WORK.md</code>).</li>
+            <li>Separated strict <code>O(1)</code> pure neural claims from bounded-GPU + linear host/disk <code>--tier2</code> paging metrics (<code>380–1,148 MB</code> host/disk, <code>19–23 tok/s</code>) across <code>README.md</code>, GitHub Pages, and HF model cards.</li>
+          </ul>
+        </section>
+
+        <section class="cl-era">
+          <div class="cl-era-hdr">
             <span class="cl-era-tag">BOLT-3.1 &bull; UNIFIED 4C RING + L_MEM SUPERVISION</span>
             <span class="cl-era-date">2026-11-27 &bull; 10d60ce &bull; bolt3.1-qwen3.5-4b.pth</span>
           </div>
           <h4>Evicted-Mass Residual Supervision &amp; Clean Option-A Artifacts</h4>
           <ul class="cl-list">
             <li>Expanded local window to unified circular <code>loc_chunks = 4</code> (<code>4C = 512</code>) and removed redundant <code>prev_kr/cur_kr</code> state tensors.</li>
-            <li>Tri-partitioned Attractors (<code>S_hh=48 + S_land=48 + S_proto=32</code>) with un-smeared updates and <code>cold_hit</code> Option-B deduplication; cut <code>16k/64k</code> WikiText KL by <code>31&ndash;36%</code> over local windows alone.</li>
+            <li>Tri-partitioned Attractors (<code>S_hh=64 + S_land=48 + S_proto=16</code>) with un-smeared updates and <code>cold_hit</code> Option-B deduplication; cut <code>16-doc 16k</code> WikiText KL vs <code>SWA_W512</code> by <code>25.0%</code> (<code>M_res</code> on) or <code>39.4%</code> (<code>NoMres R6</code>).</li>
             <li>Added soft-clipped <code>M_res</code> read, unrolled <code>--mres-tbptt 0</code>, frozen backbone <code>--freeze-proj</code>, and IndexMem-style <code>--evict-loss 0.5</code> (<code>L_mem</code>), activating <code>beta</code>/<code>eta</code> across all 8 Bolt-3 layers (incl. cold <code>[11, 19, 27]</code>) and lifting multi-seed NIAH to <code>75.0%</code> @ <code>64k</code> and <code>62.5%</code> @ <code>128k</code> (TruthfulQA <code>mc2</code> <code>32.19% &rarr; 34.15%</code>).</li>
             <li>Standardized Option-A filenames inside <code>rikkathree/bolt-qwen3.5-4b</code> (<code>bolt3.1-qwen3.5-4b.pth</code> + clean JSONs).</li>
             <li>Implemented optional <strong>Tier-2 <code>.vsa</code> Cold-Block Overflow Paging</strong> (<code>bolt3 serve --tier2</code>, <code>--tier2-topk</code>, <code>--tier2-dir</code>, <code>--tier2-max-cold</code>) keeping <code>(t2_kmin, t2_kmax)</code> bounds on GPU, spilling overflow blocks to CPU/disk <code>.vsa</code> pages with exact LogSumExp fault-in (<code>0.00e+00</code> parity) and CUDA-Graph speed prior to overflow &mdash; hitting <strong>100% (<code>24/24</code>) at <code>64k</code> &amp; <code>128k</code></strong> and lifting <code>16k_wt_4k</code> to <strong>75.0% (<code>9/12</code>)</strong> across both CPU &amp; Disk <code>.vsa</code>, while uncapped <strong><code>GSM8K @ 8192</code> reached <code>83.50%</code> vs Donor <code>80.50%</code></strong> (<code>p=0.441</code>; 7-task mean <code>69.57% vs 69.50%</code>).</li>
