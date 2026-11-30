@@ -42,6 +42,16 @@ class Bolt3MemoryBank:
         states, kv_caches = self.decoder.blank_state(self.model, 1, self.device, max_kv_len=len(ids) + 128)
         states, kv_caches, next_pos, traces = self.decoder.memorize(x_in, states, kv_caches, start_pos=0)
 
+        # Bolt-3.3 semantic attractor-key signature (mean active S_land + S_hh keys across Bolt-3 layers)
+        att_sigs = []
+        for li_a, item in enumerate(kv_caches):
+            if isinstance(item, dict) and item.get("ak") is not None and item.get("act") is not None:
+                act_m = item["act"]
+                if bool(act_m.any().item()):
+                    ak_valid = item["ak"][act_m].float()
+                    att_sigs.append(F.normalize(ak_valid.mean(dim=0).cpu(), dim=0))
+        attractor_sig = F.normalize(torch.stack(att_sigs, dim=0).mean(dim=0), dim=0) if att_sigs else None
+
         cpu_states = [s.cpu().float() if s is not None else None for s in states]
         cpu_kv = []
         for item in kv_caches:
@@ -62,6 +72,7 @@ class Bolt3MemoryBank:
             {
                 "doc_name": doc_name,
                 "router_key": router_key,
+                "attractor_sig": attractor_sig,
                 "states": cpu_states,
                 "kv_caches": cpu_kv,
                 "traces": cpu_traces,

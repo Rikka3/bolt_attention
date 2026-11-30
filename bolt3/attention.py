@@ -84,6 +84,13 @@ class _Tier2BlockStore:
         k_cpu = ok_p.detach().cpu().contiguous()
         v_cpu = ok_v.detach().cpu().contiguous()
         m_cpu = ok_m.detach().cpu().bool().contiguous()
+        if self.layer_dir is None and torch.cuda.is_available():
+            try:
+                k_cpu = k_cpu.pin_memory()
+                v_cpu = v_cpu.pin_memory()
+                m_cpu = m_cpu.pin_memory()
+            except RuntimeError:
+                pass
         item = (k_cpu, v_cpu, m_cpu)
         if self.layer_dir is not None:
             p = self.layer_dir / f"blk_{idx:05d}.vsa"
@@ -114,9 +121,20 @@ class _Tier2BlockStore:
             ks.append(k_c)
             vs.append(v_c)
             ms.append(m_c)
-        k_t = torch.stack(ks, dim=2).to(device=device, dtype=dtype)
-        v_t = torch.stack(vs, dim=2).to(device=device, dtype=dtype)
-        m_t = torch.stack(ms, dim=2).to(device=device, dtype=torch.bool)
+        nb = device.type == "cuda"
+        k_s = torch.stack(ks, dim=2)
+        v_s = torch.stack(vs, dim=2)
+        m_s = torch.stack(ms, dim=2)
+        if nb:
+            try:
+                k_s = k_s.pin_memory()
+                v_s = v_s.pin_memory()
+                m_s = m_s.pin_memory()
+            except RuntimeError:
+                pass
+        k_t = k_s.to(device=device, dtype=dtype, non_blocking=nb)
+        v_t = v_s.to(device=device, dtype=dtype, non_blocking=nb)
+        m_t = m_s.to(device=device, dtype=torch.bool, non_blocking=nb)
         return k_t, v_t, m_t
 
     def close(self):
@@ -565,11 +583,22 @@ class Bolt3Attn(nn.Module):
         n_filled_out = int(act.sum(dim=-1).min().item()) if tok_valid is not None else min(self.S, n_filled + l_tok)
         return ak, av, mass, util, pm, act, m_res, n_filled_out
 
-    def _cold_block_bounds(self, p_kp: torch.Tensor, p_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _cold_block_bounds(
+        self, p_kp: torch.Tensor, p_mask: torch.Tensor, sub_blocks: int = 4
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Bolt-3.3 sub-block `[kmin, kmax]` digest (default 4 x 32-tok sub-boxes per 128-tok block)."""
         b, hkv, c_sz, _ = p_kp.shape
         m_exp = p_mask.unsqueeze(-1).expand(b, hkv, c_sz, self.HD)
-        kmin = p_kp.masked_fill(~m_exp, 1e4).amin(dim=2, keepdim=True)
-        kmax = p_kp.masked_fill(~m_exp, -1e4).amax(dim=2, keepdim=True)
+        kp_min_src = p_kp.masked_fill(~m_exp, 1e4)
+        kp_max_src = p_kp.masked_fill(~m_exp, -1e4)
+        n_sub = int(sub_blocks) if (sub_blocks > 1 and c_sz % sub_blocks == 0) else 1
+        if n_sub > 1:
+            sub_len = c_sz // n_sub
+            kmin = kp_min_src.view(b, hkv, 1, n_sub, sub_len, self.HD).amin(dim=4)
+            kmax = kp_max_src.view(b, hkv, 1, n_sub, sub_len, self.HD).amax(dim=4)
+            return kmin, kmax
+        kmin = kp_min_src.amin(dim=2, keepdim=True)
+        kmax = kp_max_src.amax(dim=2, keepdim=True)
         return kmin, kmax
 
     def _push_cold_block(
@@ -643,6 +672,14 @@ class Bolt3Attn(nn.Module):
     def _interval_topk_indices(
         qp5: torch.Tensor, kmin: torch.Tensor, kmax: torch.Tensor, topk: int
     ) -> torch.Tensor:
+        if kmin.ndim == 5:
+            # Bolt-3.3 fine-grained sub-block digests: kmin/kmax (b, hkv, n_blk, n_sub, hd)
+            b, hkv, n_blk, n_sub, hd = kmin.shape
+            kmin_f = kmin.float().reshape(b, hkv, 1, 1, n_blk * n_sub, hd)
+            kmax_f = kmax.float().reshape(b, hkv, 1, 1, n_blk * n_sub, hd)
+            ub_sub = (qp5.clamp_min(0) * kmax_f + qp5.clamp_max(0) * kmin_f).sum(-1).amax(dim=2)
+            ub = ub_sub.view(b, hkv, qp5.shape[3], n_blk, n_sub).amax(dim=-1)
+            return torch.topk(ub, k=topk, dim=-1, largest=True).indices
         kmax6 = kmax.float().unsqueeze(2).unsqueeze(2)
         kmin6 = kmin.float().unsqueeze(2).unsqueeze(2)
         ub = (qp5.clamp_min(0) * kmax6 + qp5.clamp_max(0) * kmin6).sum(-1).amax(dim=2)

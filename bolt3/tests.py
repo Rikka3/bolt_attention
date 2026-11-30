@@ -1056,6 +1056,82 @@ def test_swa_and_disable_mres_parity():
             torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
+
+
+def test_bolt33_subblock_digests_and_cpu_engine():
+    """Bolt-3.3: Verify 5D sub-block `[kmin, kmax]` digests and native OpenMP Q4/Q8 fused CPU engine."""
+    from .cpu_engine import Bolt3CPULinear, FusedSwiGLUMLP, optimize_model_for_cpu
+
+    torch.manual_seed(33)
+    # 1. Verify sub-block bounds are strictly tighter than single-block bounds
+    cfg = dict(
+        vocab_size=256,
+        dim=64,
+        intermediate=128,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        max_T=256,
+        bolt3_C=16,
+        bolt3_S=8,
+        bolt3_n_sinks=4,
+        bolt3_cold_layers=[1],
+        bolt3_max_cold_blocks=2,
+        layer_types=["bolt3", "bolt3"],
+        eps=1e-6,
+        qk_norm=True,
+        rope_theta=10000.0,
+    )
+    m_fp = Bolt3LM(**cfg).cpu().float().eval()
+    ly = m_fp.blocks[1].attn
+    k_blk = torch.randn(1, 2, 16, 16)
+    mask_blk = torch.ones(1, 1, 16, dtype=torch.bool)
+    kmin4, kmax4 = ly._cold_block_bounds(k_blk, mask_blk, sub_blocks=4)
+    kmin1, kmax1 = ly._cold_block_bounds(k_blk, mask_blk, sub_blocks=1)
+    assert kmin4.shape == (1, 2, 1, 4, 16), f"Unexpected 5D kmin shape: {kmin4.shape}"
+    vol4 = float((kmax4 - kmin4).mean().item())
+    vol1 = float((kmax1 - kmin1).mean().item())
+    assert vol4 < vol1, f"Sub-block digest should be tighter: vol4={vol4} vs vol1={vol1}"
+
+    # Verify _interval_topk_indices handles both 5D and 4D digests cleanly
+    qp5 = torch.randn(1, 2, 2, 1, 1, 16)
+    kmin_stack = torch.cat([kmin4, kmin4 + 0.1], dim=2)
+    kmax_stack = torch.cat([kmax4, kmax4 + 0.1], dim=2)
+    idx5 = ly._interval_topk_indices(qp5, kmin_stack, kmax_stack, topk=1)
+    assert idx5.shape == (1, 2, 1, 1)
+
+    # 2. Verify Bolt3CPULinear Q8_0 / Q4_0 accuracy vs FP32 reference
+    x_lin = torch.randn(3, 64)
+    lin = torch.nn.Linear(64, 96, bias=True).eval()
+    with torch.no_grad():
+        y_ref = lin(x_lin)
+        q8 = Bolt3CPULinear(64, 96, lin.weight, lin.bias, mode="int8")
+        q4 = Bolt3CPULinear(64, 96, lin.weight, lin.bias, mode="int4")
+        err8 = float(((q8(x_lin) - y_ref).abs() / y_ref.abs().clamp_min(1.0)).mean().item())
+        err4 = float(((q4(x_lin) - y_ref).abs() / y_ref.abs().clamp_min(1.0)).mean().item())
+    assert err8 < 0.02, f"Q8_0 CPU linear relative error too high: {err8}"
+    assert err4 < 0.12, f"Q4_0 CPU linear relative error too high: {err4}"
+
+    # 3. Verify end-to-end optimize_model_for_cpu + Bolt3Decoder on CPU
+    x_tok = torch.randint(0, 256, (1, 20), dtype=torch.long)
+    with torch.no_grad():
+        logits_fp = m_fp(x_tok)
+    m_cpu, info = optimize_model_for_cpu(m_fp, dtype="int8", num_threads=2, fuse_mlp=True)
+    assert isinstance(m_cpu.blocks[0].mlp, FusedSwiGLUMLP)
+    dec = Bolt3Decoder(m_cpu, use_cuda_graph=False)
+    with torch.no_grad():
+        logits_q8, sc, kv = dec.prefill(x_tok[:, :16])
+        outs = [logits_q8]
+        for p in range(16, 20):
+            lt, sc, kv = dec.step(x_tok[:, p : p + 1], p, sc, kv)
+            outs.append(lt)
+        logits_dec = torch.cat(outs, dim=1)
+        cos = float(torch.nn.functional.cosine_similarity(logits_fp.reshape(-1), logits_dec.reshape(-1), dim=0).item())
+    dec.close()
+    assert cos > 0.99, f"CPU Q8_0 end-to-end cosine similarity too low: {cos}"
+    print(f"[bolt3.3 subblock+cpu]     vol4/vol1={vol4/vol1:.2f}  q8_err={err8:.4f}  q4_err={err4:.4f}  cpu_cos={cos:.5f}  native={info['native_openmp_simd']}")
+
+
 def run_all():
     print(f"Running Bolt-3 test suite on {_device()}...")
     test_forward_decode_parity()
@@ -1069,6 +1145,7 @@ def run_all():
     test_gemma3_hybrid_norms_rope_and_gelu_parity()
     test_tier2_vsa_paging_and_serve_cli()
     test_swa_and_disable_mres_parity()
+    test_bolt33_subblock_digests_and_cpu_engine()
     print("ALL BOLT-3 TESTS PASSED")
 
 

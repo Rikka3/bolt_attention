@@ -55,10 +55,17 @@ def _quantize_cpu_low_ram(model):
     return model.eval()
 
 
-def load_model_for_serving(ckpt_path: str, donor_tokenizer: str | None = None, quantize_cpu: bool = True):
+def load_model_for_serving(
+    ckpt_path: str,
+    donor_tokenizer: str | None = None,
+    quantize_cpu: bool = True,
+    force_cpu: bool = False,
+    cpu_dtype: str = "int8",
+    cpu_threads: int | None = None,
+):
     from transformers import AutoTokenizer
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cpu" if (force_cpu or not torch.cuda.is_available()) else "cuda")
     print(f"[bolt3-serve] Loading {ckpt_path} on {device}...")
     model, _, ck_donor, _, _ = load_bolt3_checkpoint(ckpt_path, device=device, donor_override=donor_tokenizer, eval_mode=True)
     donor_id = donor_tokenizer or ck_donor
@@ -66,11 +73,12 @@ def load_model_for_serving(ckpt_path: str, donor_tokenizer: str | None = None, q
         raise ValueError("Checkpoint lacks donor metadata; pass --donor <hf_repo_id> explicitly.")
 
     if device.type == "cpu":
-        if quantize_cpu:
-            print("[bolt3-serve] Applying low-RAM layerwise INT8 CPU quantization...")
-            model = _quantize_cpu_low_ram(model)
-        else:
-            model = model.float().eval()
+        from .cpu_engine import optimize_model_for_cpu
+
+        eff_dtype = cpu_dtype if quantize_cpu else "fp32"
+        print(f"[bolt3-serve] Applying Bolt-3.3 CPU engine (dtype={eff_dtype}, threads={cpu_threads or 'auto'})...")
+        model, cpu_info = optimize_model_for_cpu(model, dtype=eff_dtype, num_threads=cpu_threads, fuse_mlp=True)
+        print(f"[bolt3-serve] CPU engine ready: {cpu_info}")
 
     donor_dir = fetch_any_donor(donor_id)
     tokenizer = AutoTokenizer.from_pretrained(donor_dir)
@@ -119,12 +127,22 @@ def run_server(
     donor_tokenizer: str | None = None,
     host: str = "0.0.0.0",
     port: int = 8000,
-    quantize_cpu: bool = False,
+    quantize_cpu: bool = True,
+    force_cpu: bool = False,
+    cpu_dtype: str = "int8",
+    cpu_threads: int | None = None,
     tier2_topk: int = 0,
     tier2_dir: str | None = None,
     tier2_max_cold: int | None = None,
 ):
-    model, tokenizer, device = load_model_for_serving(ckpt_path, donor_tokenizer, quantize_cpu=quantize_cpu)
+    model, tokenizer, device = load_model_for_serving(
+        ckpt_path,
+        donor_tokenizer,
+        quantize_cpu=quantize_cpu,
+        force_cpu=force_cpu,
+        cpu_dtype=cpu_dtype,
+        cpu_threads=cpu_threads,
+    )
     decoder = Bolt3Decoder(
         model,
         tier2_topk=tier2_topk,

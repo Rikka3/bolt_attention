@@ -5,6 +5,7 @@
 <p>
   <a href="https://huggingface.co/rikkathree/bolt-qwen3.5-4b"><img src="https://img.shields.io/badge/HF_Checkpoint-Qwen3.5--4B_Hybrid-ff8200?style=flat-square&labelColor=141418" alt="Qwen3.5-4B Checkpoint" /></a>
   <a href="https://huggingface.co/rikkathree/bolt-qwen3-4b"><img src="https://img.shields.io/badge/HF_Checkpoint-Qwen3--4B_Full-fa500f?style=flat-square&labelColor=141418" alt="Qwen3-4B Checkpoint" /></a>
+  <a href="https://huggingface.co/rikkathree/bolt3.3-llama3.2-3b"><img src="https://img.shields.io/badge/HF_Checkpoint-Llama3.2--3B_Bolt3.3-00b894?style=flat-square&labelColor=141418" alt="Llama-3.2-3B Bolt-3.3 Checkpoint" /></a>
   <a href="https://rikka3.github.io/bolt_attention/"><img src="https://img.shields.io/badge/Walkthrough-Architecture_Docs-ffd93d?style=flat-square&labelColor=141418" alt="Interactive Architecture Walkthrough" /></a>
 </p>
 
@@ -35,6 +36,15 @@ Converted attention layers use **`Bolt3Attn`** (`bolt3/attention.py`), processin
    - Single-token steady decode (without Tier-2) packs `[sink | ak_eff | loc_ring | cold]` into unified CUDA-Graph buffers (`_Bolt3GraphRunner`), updating both `Bolt3Attn` and native `GatedDeltaNet` (`conv_state`, `recurrent_state`) in-place across chunk boundaries and power-of-2 cold buckets.
 5. **Hybrid Donor Preservation (`Qwen/Qwen3.5-4B`)**
    - Preserves native `GatedDeltaNet` (`linear_attention`) layers, zero-centered `RMSNorm` (`weight_offset=1.0`), `RMSNormGated`, partial RoPE (`partial_rotary_factor=0.25`), and `packed_q_gate` (`sigmoid(gate)` output gating) while replacing every remaining quadratic Softmax layer with `Bolt3Attn`.
+6. **Bolt-3.3 Upgrades (Fine-Grained Sub-Block Tier-2 Digests, Pinned Async DMA, & Fast Native CPU Engine)**
+   - **4×32-Token Sub-Block `[kmin, kmax]` Digests:** Splits each 128-token cold/Tier-2 block into `4` tight 32-token sub-boxes (`42%` tighter interval volume `vol4/vol1 = 0.58`, backward-compatible with 4D digests) for sharper query-aware `topk` retrieval with zero retraining.
+   - **Pinned Async Tier-2 DMA:** `_Tier2BlockStore` pins host-RAM cold blocks and issues `non_blocking=True` GPU transfers in `fetch()`.
+   - **High-Speed CPU Inference Engine (`bolt3/cpu_engine.py`):** Auto-compiled native C++/OpenMP SIMD (`-O3 -march=native -fopenmp`) group-32 `Q8_0` (`int8`) and split-half `Q4_0` (`int4`) weight-only GEMV/GEMM kernels + **`FusedSwiGLUMLP`** (`gate_proj + up_proj` fused into 1 GEMV) + `bf16` oneDNN path + `malloc_trim(0)` low-RAM cleanup.
+   - **Verified CPU Throughput (`meta-llama/Llama-3.2-3B-Instruct` Bolt-3.3 `auto4`, 16 CPU threads, native OpenMP SIMD):**
+     - `int8` (`Q8_0`, default): **`14.54 tok/s` decode**, `36.13 tok/s` prefill (`q8_err = 0.0016`, `cpu_cos = 1.00000`)
+     - `bf16` (oneDNN): **`11.62 tok/s` decode**, `64.25 tok/s` prefill
+     - `int4` (`Q4_0`, lowest RAM): **`5.81 tok/s` decode**, `7.73 tok/s` prefill (`q4_err = 0.0318`)
+   - **Semantic Attractor-Key Cartridge Signatures (`bolt3/memory_bank.py`):** Persists normalized `S_land`/`S_hh` attractor-key signatures alongside `router_key` inside `.vsa` cartridges.
 
 ---
 
@@ -124,6 +134,9 @@ python -m bolt3 benchmark --ckpt checkpoints/bolt3.1-qwen3.5-4b.pth --donor Qwen
 python -m bolt3 serve --ckpt checkpoints/bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --port 8000
 # Optional Tier-2 `.vsa` cold-block overflow paging past GPU cold blocks (`--tier2-dir` for disk `.vsa` pages):
 python -m bolt3 serve --ckpt checkpoints/bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --port 8000 --tier2 [--tier2-topk 8] [--tier2-dir ./vsa_pages] [--tier2-max-cold 32]
+# Bolt-3.3 Fast CPU inference server & CPU throughput benchmark:
+python -m bolt3 serve --ckpt checkpoints/bolt33_llama32_3b_latest.pth --donor meta-llama/Llama-3.2-3B-Instruct --cpu --cpu-dtype int8 --port 8000
+python -m bolt3 cpubench --ckpt checkpoints/bolt33_llama32_3b_latest.pth --donor meta-llama/Llama-3.2-3B-Instruct --dtypes int8,bf16,int4
 ```
 
 ---
@@ -149,5 +162,6 @@ Bolt-3 / Bolt-3.1 composes established streaming, KV-merging, delta-rule, min/ma
 - `bolt3/inspector.py` — HuggingFace snapshot download, safetensor inspection (incl. `linear_attn.*`, `mtp.*` skip, `packed_q_gate`), and weight mapping.
 - `bolt3/profiles.py` — Donor sampling & data-mix profile detection (`reasoning`, `chat`, `base`).
 - `bolt3/converter.py` — `convert_donor_model`, Stage-1 attention transfer, Stage-2 KD healing, Stage-3 `onpolicy_distill`, and `scan_checkpoint`.
+- `bolt3/cpu_engine.py` — Bolt-3.3 native OpenMP SIMD `Q8_0`/`Q4_0`/`BF16` CPU inference engine, `FusedSwiGLUMLP`, and `benchmark_cpu_model`.
 - `bolt3/memory_bank.py` — Disk-backed `.vsa` neural state cartridges (`Bolt3MemoryBank`).
 - `bolt3/diagnose.py`, `hubcheck.py`, `benchmark.py`, `server.py`, `tests.py`, `cli.py` — Diagnostics, 7-task + scaling evaluation, OpenAI-compatible serving, and 8-test CPU/CUDA unit suite.

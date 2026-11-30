@@ -118,6 +118,9 @@ def main(argv: list[str] | None = None):
     p_serve.add_argument("--host", default="0.0.0.0")
     p_serve.add_argument("--port", type=int, default=8000)
     p_serve.add_argument("--no-quantize", action="store_true")
+    p_serve.add_argument("--cpu", action="store_true", help="Force Bolt-3.3 CPU inference engine even when CUDA is available")
+    p_serve.add_argument("--cpu-dtype", choices=["int4", "int8", "bf16", "fp32"], default="int8", help="CPU weight precision (default: int8)")
+    p_serve.add_argument("--cpu-threads", type=int, default=None, help="CPU OpenMP/PyTorch thread count override")
     p_serve.add_argument(
         "--tier2",
         action="store_true",
@@ -140,6 +143,14 @@ def main(argv: list[str] | None = None):
         default=None,
         help="Optional GPU cold-block cap override on cold-armed layers when Tier-2 is active",
     )
+
+    p_cb = sub.add_parser("cpubench", help="Benchmark Bolt-3.3 CPU inference speed (tok/s) and RSS RAM")
+    p_cb.add_argument("--ckpt", required=True, help="Path to Bolt-3 .pth checkpoint")
+    p_cb.add_argument("--donor", default=None)
+    p_cb.add_argument("--dtypes", default="int4,int8", help="Comma-separated CPU dtypes (e.g. int4,int8,bf16)")
+    p_cb.add_argument("--prompt-len", type=int, default=128)
+    p_cb.add_argument("--gen-tokens", type=int, default=32)
+    p_cb.add_argument("--threads", type=int, default=None)
 
     sub.add_parser("test", help="Run Bolt-3 parity, gradient, boundary, and cartridge test suite")
 
@@ -270,9 +281,23 @@ def main(argv: list[str] | None = None):
             host=args.host,
             port=args.port,
             quantize_cpu=not args.no_quantize,
+            force_cpu=args.cpu,
+            cpu_dtype=args.cpu_dtype,
+            cpu_threads=args.cpu_threads,
             tier2_topk=eff_t2_topk,
             tier2_dir=args.tier2_dir,
             tier2_max_cold=args.tier2_max_cold,
+        )
+    elif args.cmd == "cpubench":
+        from .cpu_engine import benchmark_cpu_model
+
+        benchmark_cpu_model(
+            args.ckpt,
+            donor_id=args.donor,
+            dtypes=tuple(x.strip() for x in args.dtypes.split(",") if x.strip()),
+            prompt_len=args.prompt_len,
+            gen_tokens=args.gen_tokens,
+            num_threads=args.threads,
         )
     elif args.cmd == "test":
         from .tests import run_all
