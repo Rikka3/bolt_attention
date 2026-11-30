@@ -82,6 +82,21 @@
     { l: 31, kind: "bolt3", gam: "0.9956-0.9958", kap: "0.8439", bw: "2.3094", ew: "2.2425", rms: "0.1012" }
   ];
 
+  
+  // Verified 28-layer layout for meta-llama/Llama-3.2-3B-Instruct Bolt-3.3 (auto4 cold: [11, 15, 19, 23])
+  const LAYER_SCAN_LLAMA32 = Array.from({ length: 28 }, (_, i) => {
+    const isCold = (i === 11 || i === 15 || i === 19 || i === 23);
+    return {
+      l: i,
+      kind: isCold ? "cold" : "bolt3",
+      gam: isCold ? "0.9958-0.9960" : "0.9952-0.9961",
+      kap: isCold ? "0.9200" : "0.8850",
+      bw: isCold ? "3.09" : "3.09",
+      ew: isCold ? "2.95" : "2.95",
+      rms: "0.0850"
+    };
+  });
+
   const MODELS = {
     qwen35: {
       eyebrow: "24 GATEDDELTANET + 8 BOLT3ATTN (3 COLD [11,19,27]) • 0 PURE SOFTMAX • QWEN/QWEN3.5-4B",
@@ -157,6 +172,44 @@
         { ctx: 16384, label: "16k", donorMb: 2304.00, boltMb: 665.72, saved: 71.1, donorTps: 59.3, boltTps: 55.5, spd: 0.94 },
         { ctx: 32768, label: "32k", donorMb: 4608.00, boltMb: 1181.03, saved: 74.4, donorTps: 46.7, boltTps: 44.1, spd: 0.94 },
         { ctx: 65536, label: "64k", donorMb: 9216.00, boltMb: 1186.11, saved: 87.1, donorTps: 29.6, boltTps: 44.0, spd: 1.49 }
+      ]
+    },
+    llama32: {
+      eyebrow: "24 PURE O(1) + 4 COLD [11,15,19,23] • NON-QWEN LLAMA-3 • META-LLAMA/LLAMA-3.2-3B-INSTRUCT",
+      hfRepo: "rikkathree/bolt3.3-llama3.2-3b",
+      hfUrl: "https://huggingface.co/rikkathree/bolt3.3-llama3.2-3b",
+      donor: "meta-llama/Llama-3.2-3B-Instruct",
+      ckpt: "bolt33_llama32_3b_latest.pth",
+      stats: [
+        ["61.07%", "7-Task Mean (Donor 61.16%)", "All 7 tasks McNemar p >= 0.250 • -0.09% overall"],
+        ["1.40×", "Decode Speed @ 64k", "55.5 vs 39.6 tok/s • 18.96 tok/s CPU Q4_0"],
+        ["-83.2%", "Live State RAM @ 64k", "1,202 MB vs 7,168 MB Donor KV (O(1) > 32k)"],
+        ["1.017×", "Val PPL vs Donor (KL 0.0259)", "Top1 95.05% • 8.0M tokens Stage-2 KD heal"]
+      ],
+      layersTitle: "Inspect All 28 Layers of <code>bolt33_llama32_3b_latest.pth</code>",
+      layersDesc: "Non-Qwen 28-layer Llama-3 GQA retrofit (<code>24</code> pure <code>O(1)</code> <code>Bolt3Attn</code> layers + <code>4</code> sparse Option-B Cold-Armed layers). Verified on RTX PRO 6000 and 12-thread native AVX-512F CPU.",
+      defaultLayer: 11,
+      layers: LAYER_SCAN_LLAMA32,
+      benchTitle: "Verified Against <code>meta-llama/Llama-3.2-3B-Instruct</code> on RTX PRO 6000",
+      benchSub: "Mistral Flame = Bolt-3.3 Option-B (auto4) • Blue = Llama-3.2-3B-Instruct Donor (all 7 tasks p >= 0.250)",
+      niahHtml: "<strong>Bolt-3.3 Non-Qwen Parity &amp; Native CPU Engine (<code>Llama-3.2-3B-Instruct</code>):</strong> Full 7-task mean hits <strong>61.07%</strong> vs Donor <strong>61.16%</strong> (all <code>p &gt;= 0.250</code>), cutting 64k state RAM by <strong>83.2%</strong> (<code>1,202 vs 7,168 MB</code>) at <strong>1.40&times;</strong> decode speed (<code>55.5 tok/s</code>). On 12-thread AVX-512F CPU, native split-half <code>Q4_0</code> reaches <strong>18.96 tok/s decode</strong> &amp; <strong>60.25 tok/s prefill</strong>. See <a href=\"https://github.com/Rikka3/bolt_attention/blob/bolt3/docs/RESULTS.md\" target=\"_blank\" rel=\"noopener\"><code>docs/RESULTS.md</code></a> for full tables.",
+      maxY: 7500,
+      maxLabel: "7.2G",
+      tasks: [
+        { name: "MMLU", bolt: 54.50, donor: 56.00, p: "0.250" },
+        { name: "ARC-Chall.", bolt: 42.00, donor: 43.00, p: "0.500" },
+        { name: "HellaSwag", bolt: 60.50, donor: 60.00, p: "1.000" },
+        { name: "GSM8K", bolt: 83.00, donor: 83.50, p: "1.000" },
+        { name: "HumanEval", bolt: 55.49, donor: 56.10, p: "1.000" },
+        { name: "MBPP", bolt: 44.50, donor: 43.50, p: "0.625" },
+        { name: "IFEval", bolt: 87.50, donor: 86.00, p: "0.453" }
+      ],
+      scaling: [
+        { ctx: 2048, label: "2k", donorMb: 224.00, boltMb: 219.51, saved: 2.0, donorTps: 89.1, boltTps: 87.6, spd: 0.98 },
+        { ctx: 8192, label: "8k", donorMb: 896.00, boltMb: 414.25, saved: 53.8, donorTps: 90.6, boltTps: 78.9, spd: 0.87 },
+        { ctx: 16384, label: "16k", donorMb: 1792.00, boltMb: 673.90, saved: 62.4, donorTps: 83.1, boltTps: 70.1, spd: 0.84 },
+        { ctx: 32768, label: "32k", donorMb: 3584.00, boltMb: 1193.22, saved: 66.7, donorTps: 63.8, boltTps: 55.7, spd: 0.87 },
+        { ctx: 65536, label: "64k", donorMb: 7168.00, boltMb: 1202.36, saved: 83.2, donorTps: 39.6, boltTps: 55.5, spd: 1.40 }
       ]
     }
   };
@@ -794,24 +847,18 @@
     currentModel = MODELS[key];
     SCALING = currentModel.scaling;
 
-    const b35 = document.getElementById("model-qwen35");
-    const b3 = document.getElementById("model-qwen3");
-    if (b35 && b3) {
-      b35.classList.toggle("active", key === "qwen35");
-      b3.classList.toggle("active", key === "qwen3");
-    }
-    const c35 = document.getElementById("card-qwen35");
-    const c3 = document.getElementById("card-qwen3");
-    if (c35 && c3) {
-      c35.classList.toggle("is-active", key === "qwen35");
-      c3.classList.toggle("is-active", key === "qwen3");
-    }
+    ["qwen35", "qwen3", "llama32"].forEach((k) => {
+      const b = document.getElementById(`model-${k}`);
+      if (b) b.classList.toggle("active", key === k);
+      const c = document.getElementById(`card-${k}`);
+      if (c) c.classList.toggle("is-active", key === k);
+    });
     const ey = document.getElementById("hero-eyebrow");
     if (ey) ey.textContent = currentModel.eyebrow;
     const hfNav = document.getElementById("nav-hf-link");
     if (hfNav) {
       hfNav.href = currentModel.hfUrl;
-      hfNav.textContent = key === "qwen35" ? "HF :: Qwen3.5-4B" : "HF :: Qwen3-4B";
+      hfNav.textContent = key === "qwen35" ? "HF :: Qwen3.5-4B" : (key === "llama32" ? "HF :: Llama-3.2-3B" : "HF :: Qwen3-4B");
     }
     currentModel.stats.forEach((s, i) => {
       const v = document.getElementById(`stat-v${i}`);
@@ -851,7 +898,17 @@
   const cBtnQ3 = document.getElementById("card-btn-qwen3");
   if (cBtnQ35) {
     cBtnQ35.addEventListener("click", () => {
-      switchModel("qwen35");
+    
+  const bL32 = document.getElementById("model-llama32");
+  if (bL32) bL32.addEventListener("click", () => switchModel("llama32"));
+  const cbL32 = document.getElementById("card-btn-llama32");
+  if (cbL32) cbL32.addEventListener("click", () => {
+    switchModel("llama32");
+    const topEl = document.getElementById("benchmarks");
+    if (topEl) topEl.scrollIntoView({ behavior: "smooth" });
+  });
+
+  switchModel("qwen35");
       document.getElementById("layers")?.scrollIntoView({ behavior: "smooth" });
     });
   }

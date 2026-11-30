@@ -51,6 +51,7 @@
       <div class="mode-toggle" style="margin-bottom:18px;display:inline-flex" role="group" aria-label="Select flagship model metrics">
         <button class="mode-btn active" id="model-qwen35">Qwen3.5-4B Hybrid (New)</button>
         <button class="mode-btn" id="model-qwen3">Qwen3-4B Full (36/36)</button>
+          <button type="button" class="mode-btn" id="model-llama32">Llama-3.2-3B (Bolt-3.3)</button>
       </div>
 
       <div class="stats-strip" data-reveal>
@@ -334,11 +335,12 @@
         <div class="model-metrics">
           <div><div class="ld-label">CPU Q4_0 Decode</div><div class="ld-val">18.96 tok/s</div></div>
           <div><div class="ld-label">CPU Q4_0 Prefill</div><div class="ld-val">60.25 tok/s</div></div>
-          <div><div class="ld-label">Init Val PPL</div><div class="ld-val">1.026&times; Donor</div></div>
-          <div><div class="ld-label">Sub-Block Vol</div><div class="ld-val">-42% tighter</div></div>
+          <div><div class="ld-label">7-Task Mean</div><div class="ld-val">61.07% vs 61.16%</div></div>
+          <div><div class="ld-label">64k State RAM</div><div class="ld-val">-83.2% (1.40&times;)</div></div>
         </div>
         <div class="model-card-actions">
-          <a href="https://huggingface.co/rikkathree/bolt3.3-llama3.2-3b" target="_blank" rel="noopener" class="btn btn-primary">HuggingFace Repo &nearr;</a>
+          <button type="button" class="btn btn-primary" id="card-btn-llama32">Inspect in Walkthrough &uarr;</button>
+          <a href="https://huggingface.co/rikkathree/bolt3.3-llama3.2-3b" target="_blank" rel="noopener" class="btn">HuggingFace Repo &nearr;</a>
         </div>
       </article>
     </div>
