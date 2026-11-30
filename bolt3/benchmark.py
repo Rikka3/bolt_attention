@@ -371,7 +371,7 @@ def _auto_eval_batch_size(device: torch.device, override: int | None = None) -> 
         return 4
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     if vram_gb >= 80.0:
-        return 64
+        return 128
     if vram_gb >= 40.0:
         return 32
     if vram_gb >= 20.0:
@@ -623,7 +623,8 @@ def _eval_model_body(
         if "GSM8K" not in out:
             rows = _load_rows("openai/gsm8k", "main", "test", gsm8k_limit)
             prompts_gsm = [gsm8k_prompt(tok, r["question"]) for r in rows]
-            gens_gsm = _gen_batch(prompts_gsm, max_new=gsm_max_new, temperature=0.2, top_p=0.85, base_seed=1000, label="GSM8K")
+            eff_gsm_cap = gsm_max_new if has_think_vocab else min(gsm_max_new, 512)
+            gens_gsm = _gen_batch(prompts_gsm, max_new=eff_gsm_cap, temperature=0.2, top_p=0.85, base_seed=1000, label="GSM8K")
             lengths, trunc_cnt = [], 0
 
             def _eval_gsm(idx, r):
