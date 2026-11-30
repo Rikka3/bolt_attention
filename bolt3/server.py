@@ -60,7 +60,7 @@ def load_model_for_serving(
     donor_tokenizer: str | None = None,
     quantize_cpu: bool = True,
     force_cpu: bool = False,
-    cpu_dtype: str = "int8",
+    cpu_dtype: str = "int4",
     cpu_threads: int | None = None,
 ):
     from transformers import AutoTokenizer

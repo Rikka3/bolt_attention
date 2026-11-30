@@ -34,6 +34,9 @@ _CPP_SOURCE = r"""
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 extern "C" {
 
@@ -43,7 +46,145 @@ void bolt3_set_omp_threads(int n) {
 #endif
 }
 
-// Group-32 symmetric INT8 GEMV/GEMM: Y[N, M] = X[N, K] @ W[M, K]^T + bias[M]
+static inline float dot_q8_row(
+    const int8_t* __restrict__ w_row,
+    const float* __restrict__ s_row,
+    const float* __restrict__ x,
+    int n_groups, int G
+) {
+#if defined(__AVX512F__)
+    if (G == 32) {
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        for (int g = 0; g < n_groups; ++g) {
+            const int8_t* wg = w_row + (int64_t)g * 32;
+            const float* xg = x + (int64_t)g * 32;
+            __m512 sc = _mm512_set1_ps(s_row[g]);
+            __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)wg)));
+            __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(wg + 16))));
+            __m512 x0 = _mm512_loadu_ps(xg);
+            __m512 x1 = _mm512_loadu_ps(xg + 16);
+            acc0 = _mm512_fmadd_ps(_mm512_mul_ps(w0, x0), sc, acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_mul_ps(w1, x1), sc, acc1);
+        }
+        return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (G == 32) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (int g = 0; g < n_groups; ++g) {
+            const int8_t* wg = w_row + (int64_t)g * 32;
+            const float* xg = x + (int64_t)g * 32;
+            __m256 sc = _mm256_set1_ps(s_row[g]);
+            __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(wg + 0))));
+            __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(wg + 8))));
+            __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(wg + 16))));
+            __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(wg + 24))));
+            __m256 s0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xg + 0), _mm256_mul_ps(w1, _mm256_loadu_ps(xg + 8)));
+            __m256 s1 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xg + 16), _mm256_mul_ps(w3, _mm256_loadu_ps(xg + 24)));
+            acc0 = _mm256_fmadd_ps(s0, sc, acc0);
+            acc1 = _mm256_fmadd_ps(s1, sc, acc1);
+        }
+        __m256 sum = _mm256_add_ps(acc0, acc1);
+        __m128 lo = _mm256_castps256_ps128(sum);
+        __m128 hi = _mm256_extractf128_ps(sum, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        return _mm_cvtss_f32(s4);
+    }
+#endif
+    float acc = 0.0f;
+    for (int g = 0; g < n_groups; ++g) {
+        const int8_t* __restrict__ wg = w_row + (int64_t)g * G;
+        const float* __restrict__ xg = x + (int64_t)g * G;
+        float gsum = 0.0f;
+        #pragma omp simd reduction(+:gsum)
+        for (int i = 0; i < G; ++i) {
+            gsum += (float)wg[i] * xg[i];
+        }
+        acc += gsum * s_row[g];
+    }
+    return acc;
+}
+
+static inline float dot_q4_row(
+    const uint8_t* __restrict__ w_row,
+    const float* __restrict__ s_row,
+    const float* __restrict__ x,
+    int n_groups, int G
+) {
+#if defined(__AVX512F__)
+    if (G == 32) {
+        const __m128i mask0f = _mm_set1_epi8(0x0F);
+        const __m128i bias8 = _mm_set1_epi8(8);
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        for (int g = 0; g < n_groups; ++g) {
+            const uint8_t* wg = w_row + (int64_t)g * 16;
+            const float* xg = x + (int64_t)g * 32;
+            __m128i packed = _mm_loadu_si128((const __m128i*)wg);
+            __m128i lo8 = _mm_sub_epi8(_mm_and_si128(packed, mask0f), bias8);
+            __m128i hi8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask0f), bias8);
+            __m512 sc = _mm512_set1_ps(s_row[g]);
+            __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo8));
+            __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi8));
+            acc0 = _mm512_fmadd_ps(_mm512_mul_ps(w0, _mm512_loadu_ps(xg)), sc, acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_mul_ps(w1, _mm512_loadu_ps(xg + 16)), sc, acc1);
+        }
+        return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (G == 32) {
+        const __m128i mask0f = _mm_set1_epi8(0x0F);
+        const __m128i bias8 = _mm_set1_epi8(8);
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (int g = 0; g < n_groups; ++g) {
+            const uint8_t* wg = w_row + (int64_t)g * 16;
+            const float* xg = x + (int64_t)g * 32;
+            __m128i packed = _mm_loadu_si128((const __m128i*)wg);
+            __m128i lo8 = _mm_sub_epi8(_mm_and_si128(packed, mask0f), bias8);
+            __m128i hi8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask0f), bias8);
+            __m256 sc = _mm256_set1_ps(s_row[g]);
+            __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo8));
+            __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo8, 8)));
+            __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi8));
+            __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi8, 8)));
+            __m256 s0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xg + 0), _mm256_mul_ps(w1, _mm256_loadu_ps(xg + 8)));
+            __m256 s1 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xg + 16), _mm256_mul_ps(w3, _mm256_loadu_ps(xg + 24)));
+            acc0 = _mm256_fmadd_ps(s0, sc, acc0);
+            acc1 = _mm256_fmadd_ps(s1, sc, acc1);
+        }
+        __m256 sum = _mm256_add_ps(acc0, acc1);
+        __m128 lo = _mm256_castps256_ps128(sum);
+        __m128 hi = _mm256_extractf128_ps(sum, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        return _mm_cvtss_f32(s4);
+    }
+#endif
+    const int half_G = G >> 1;
+    float acc = 0.0f;
+    for (int g = 0; g < n_groups; ++g) {
+        const uint8_t* __restrict__ wg = w_row + (int64_t)g * half_G;
+        const float* __restrict__ xg = x + (int64_t)g * G;
+        const float* __restrict__ xg_hi = xg + half_G;
+        float gsum = 0.0f;
+        #pragma omp simd reduction(+:gsum)
+        for (int j = 0; j < half_G; ++j) {
+            uint8_t byte = wg[j];
+            float w0 = (float)((int)(byte & 0x0Fu) - 8);
+            float w1 = (float)((int)(byte >> 4) - 8);
+            gsum += w0 * xg[j] + w1 * xg_hi[j];
+        }
+        acc += gsum * s_row[g];
+    }
+    return acc;
+}
+
 void bolt3_gemm_q8_0(
     const int8_t* __restrict__ W,
     const float* __restrict__ scales,
@@ -56,49 +197,20 @@ void bolt3_gemm_q8_0(
     if (N == 1) {
         #pragma omp parallel for schedule(static)
         for (int m = 0; m < M; ++m) {
-            const int8_t* __restrict__ w_row = W + (int64_t)m * K;
-            const float* __restrict__ s_row = scales + (int64_t)m * n_groups;
-            float acc = bias ? bias[m] : 0.0f;
-            for (int g = 0; g < n_groups; ++g) {
-                const int8_t* __restrict__ wg = w_row + g * G;
-                const float* __restrict__ xg = X + g * G;
-                float gsum = 0.0f;
-                #pragma omp simd reduction(+:gsum)
-                for (int i = 0; i < G; ++i) {
-                    gsum += (float)wg[i] * xg[i];
-                }
-                acc += gsum * s_row[g];
-            }
-            Y[m] = acc;
+            float acc = dot_q8_row(W + (int64_t)m * K, scales + (int64_t)m * n_groups, X, n_groups, G);
+            Y[m] = bias ? (acc + bias[m]) : acc;
         }
     } else {
         #pragma omp parallel for collapse(2) schedule(static)
         for (int n = 0; n < N; ++n) {
             for (int m = 0; m < M; ++m) {
-                const float* __restrict__ x_row = X + (int64_t)n * K;
-                const int8_t* __restrict__ w_row = W + (int64_t)m * K;
-                const float* __restrict__ s_row = scales + (int64_t)m * n_groups;
-                float acc = bias ? bias[m] : 0.0f;
-                for (int g = 0; g < n_groups; ++g) {
-                    const int8_t* __restrict__ wg = w_row + g * G;
-                    const float* __restrict__ xg = x_row + g * G;
-                    float gsum = 0.0f;
-                    #pragma omp simd reduction(+:gsum)
-                    for (int i = 0; i < G; ++i) {
-                        gsum += (float)wg[i] * xg[i];
-                    }
-                    acc += gsum * s_row[g];
-                }
-                Y[(int64_t)n * M + m] = acc;
+                float acc = dot_q8_row(W + (int64_t)m * K, scales + (int64_t)m * n_groups, X + (int64_t)n * K, n_groups, G);
+                Y[(int64_t)n * M + m] = bias ? (acc + bias[m]) : acc;
             }
         }
     }
 }
 
-// Group-32 symmetric packed INT4 (Q4_0) GEMV/GEMM.
-// Each byte packs two 4-bit unsigned nibbles in [0..15] representing [-8..+7]:
-//   w[2*j]   = (int)(byte & 0x0F) - 8
-//   w[2*j+1] = (int)(byte >> 4)   - 8
 void bolt3_gemm_q4_0(
     const uint8_t* __restrict__ Wp,
     const float* __restrict__ scales,
@@ -109,52 +221,18 @@ void bolt3_gemm_q4_0(
 ) {
     const int n_groups = K / G;
     const int half_K = K >> 1;
-    const int half_G = G >> 1;
     if (N == 1) {
         #pragma omp parallel for schedule(static)
         for (int m = 0; m < M; ++m) {
-            const uint8_t* __restrict__ w_row = Wp + (int64_t)m * half_K;
-            const float* __restrict__ s_row = scales + (int64_t)m * n_groups;
-            float acc = bias ? bias[m] : 0.0f;
-            for (int g = 0; g < n_groups; ++g) {
-                const uint8_t* __restrict__ wg = w_row + g * half_G;
-                const float* __restrict__ xg = X + g * G;
-                float gsum = 0.0f;
-                const float* __restrict__ xg_hi = xg + half_G;
-                #pragma omp simd reduction(+:gsum)
-                for (int j = 0; j < half_G; ++j) {
-                    uint8_t byte = wg[j];
-                    float w0 = (float)((int)(byte & 0x0Fu) - 8);
-                    float w1 = (float)((int)(byte >> 4) - 8);
-                    gsum += w0 * xg[j] + w1 * xg_hi[j];
-                }
-                acc += gsum * s_row[g];
-            }
-            Y[m] = acc;
+            float acc = dot_q4_row(Wp + (int64_t)m * half_K, scales + (int64_t)m * n_groups, X, n_groups, G);
+            Y[m] = bias ? (acc + bias[m]) : acc;
         }
     } else {
         #pragma omp parallel for collapse(2) schedule(static)
         for (int n = 0; n < N; ++n) {
             for (int m = 0; m < M; ++m) {
-                const float* __restrict__ x_row = X + (int64_t)n * K;
-                const uint8_t* __restrict__ w_row = Wp + (int64_t)m * half_K;
-                const float* __restrict__ s_row = scales + (int64_t)m * n_groups;
-                float acc = bias ? bias[m] : 0.0f;
-                for (int g = 0; g < n_groups; ++g) {
-                    const uint8_t* __restrict__ wg = w_row + g * half_G;
-                    const float* __restrict__ xg = x_row + g * G;
-                    float gsum = 0.0f;
-                    const float* __restrict__ xg_hi = xg + half_G;
-                    #pragma omp simd reduction(+:gsum)
-                    for (int j = 0; j < half_G; ++j) {
-                        uint8_t byte = wg[j];
-                        float w0 = (float)((int)(byte & 0x0Fu) - 8);
-                        float w1 = (float)((int)(byte >> 4) - 8);
-                        gsum += w0 * xg[j] + w1 * xg_hi[j];
-                    }
-                    acc += gsum * s_row[g];
-                }
-                Y[(int64_t)n * M + m] = acc;
+                float acc = dot_q4_row(Wp + (int64_t)m * half_K, scales + (int64_t)m * n_groups, X + (int64_t)n * K, n_groups, G);
+                Y[(int64_t)n * M + m] = bias ? (acc + bias[m]) : acc;
             }
         }
     }
@@ -471,7 +549,7 @@ def _replace_linears_recursive(module: nn.Module, mode: str, group_size: int):
 
 def optimize_model_for_cpu(
     model: nn.Module,
-    dtype: str = "int8",
+    dtype: str = "int4",
     num_threads: int | None = None,
     fuse_mlp: bool = True,
     group_size: int = 32,

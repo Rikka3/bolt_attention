@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None):
     p_serve.add_argument("--port", type=int, default=8000)
     p_serve.add_argument("--no-quantize", action="store_true")
     p_serve.add_argument("--cpu", action="store_true", help="Force Bolt-3.3 CPU inference engine even when CUDA is available")
-    p_serve.add_argument("--cpu-dtype", choices=["int4", "int8", "bf16", "fp32"], default="int8", help="CPU weight precision (default: int8)")
+    p_serve.add_argument("--cpu-dtype", choices=["int4", "int8", "bf16", "fp32"], default="int4", help="CPU weight precision (default: int4)")
     p_serve.add_argument("--cpu-threads", type=int, default=None, help="CPU OpenMP/PyTorch thread count override")
     p_serve.add_argument(
         "--tier2",

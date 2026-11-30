@@ -40,10 +40,10 @@ Converted attention layers use **`Bolt3Attn`** (`bolt3/attention.py`), processin
    - **4×32-Token Sub-Block `[kmin, kmax]` Digests:** Splits each 128-token cold/Tier-2 block into `4` tight 32-token sub-boxes (`42%` tighter interval volume `vol4/vol1 = 0.58`, backward-compatible with 4D digests) for sharper query-aware `topk` retrieval with zero retraining.
    - **Pinned Async Tier-2 DMA:** `_Tier2BlockStore` pins host-RAM cold blocks and issues `non_blocking=True` GPU transfers in `fetch()`.
    - **High-Speed CPU Inference Engine (`bolt3/cpu_engine.py`):** Auto-compiled native C++/OpenMP SIMD (`-O3 -march=native -fopenmp`) group-32 `Q8_0` (`int8`) and split-half `Q4_0` (`int4`) weight-only GEMV/GEMM kernels + **`FusedSwiGLUMLP`** (`gate_proj + up_proj` fused into 1 GEMV) + `bf16` oneDNN path + `malloc_trim(0)` low-RAM cleanup.
-   - **Verified CPU Throughput (`meta-llama/Llama-3.2-3B-Instruct` Bolt-3.3 `auto4`, 16 CPU threads, native OpenMP SIMD):**
-     - `int8` (`Q8_0`, default): **`14.54 tok/s` decode**, `36.13 tok/s` prefill (`q8_err = 0.0016`, `cpu_cos = 1.00000`)
-     - `bf16` (oneDNN): **`11.62 tok/s` decode**, `64.25 tok/s` prefill
-     - `int4` (`Q4_0`, lowest RAM): **`5.81 tok/s` decode**, `7.73 tok/s` prefill (`q4_err = 0.0318`)
+   - **Verified CPU Throughput (`meta-llama/Llama-3.2-3B-Instruct` Bolt-3.3 `auto4`, explicit AVX-512F / AVX2+FMA OpenMP SIMD, 12–16 threads):**
+     - `int4` (`Q4_0`, default, lowest RAM): **`18.96 tok/s` decode**, **`60.25 tok/s` prefill** (`6,170 MB` RSS, `3.81e-6` vs. exact PyTorch dequant, `cos = 0.9945`)
+     - `int8` (`Q8_0`): **`14.74 tok/s` decode**, **`53.83 tok/s` prefill** (`7,511 MB` RSS, `cos = 0.99999`)
+     - `bf16` (oneDNN): **`11.62 tok/s` decode**, **`64.25 tok/s` prefill** (`9,525 MB` RSS, unquantized)
    - **Semantic Attractor-Key Cartridge Signatures (`bolt3/memory_bank.py`):** Persists normalized `S_land`/`S_hh` attractor-key signatures alongside `router_key` inside `.vsa` cartridges.
 
 ---
@@ -135,7 +135,7 @@ python -m bolt3 serve --ckpt checkpoints/bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwe
 # Optional Tier-2 `.vsa` cold-block overflow paging past GPU cold blocks (`--tier2-dir` for disk `.vsa` pages):
 python -m bolt3 serve --ckpt checkpoints/bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --port 8000 --tier2 [--tier2-topk 8] [--tier2-dir ./vsa_pages] [--tier2-max-cold 32]
 # Bolt-3.3 Fast CPU inference server & CPU throughput benchmark:
-python -m bolt3 serve --ckpt checkpoints/bolt33_llama32_3b_latest.pth --donor meta-llama/Llama-3.2-3B-Instruct --cpu --cpu-dtype int8 --port 8000
+python -m bolt3 serve --ckpt checkpoints/bolt33_llama32_3b_latest.pth --donor meta-llama/Llama-3.2-3B-Instruct --cpu --cpu-dtype int4 --port 8000
 python -m bolt3 cpubench --ckpt checkpoints/bolt33_llama32_3b_latest.pth --donor meta-llama/Llama-3.2-3B-Instruct --dtypes int8,bf16,int4
 ```
 
