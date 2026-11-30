@@ -678,6 +678,8 @@ def _eval_model_body(
                         p_str = p_str.rstrip() + "\n</think>\n\n```python\n" + prompt_code
                     elif p_str.rstrip().endswith("</think>"):
                         p_str = p_str.rstrip() + "\n\n```python\n" + prompt_code
+                    else:
+                        p_str = p_str.rstrip() + "\n```python\n" + prompt_code
                 except Exception:
                     p_str = prompt_code
                 prompts_he.append(p_str)
@@ -722,6 +724,8 @@ def _eval_model_body(
                         p_str = p_str.rstrip() + "\n</think>\n\n```python\n" + p_code
                     elif p_str.rstrip().endswith("</think>"):
                         p_str = p_str.rstrip() + "\n\n```python\n" + p_code
+                    else:
+                        p_str = p_str.rstrip() + "\n```python\n" + p_code
                 except Exception:
                     p_str = p_code
                 prompts_mb.append(p_str)
