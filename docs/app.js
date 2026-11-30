@@ -293,11 +293,13 @@
     { name: "03 / Tri-Partition Attractors", geom: "S=128 (64 HH + 48 Land + 16 Proto)", memOptB: "-25.0% / -39.4% 16k KL vs W512", memFull: "-25.0% / -39.4% 16k KL vs W512" },
     { name: "04 / Gershgorin M_res (Cartridges)", geom: "Matrix [HKV, HD, HD] float32", memOptB: "0.0 erase (.vsa) | NoMres R6: -0.0121 KL", memFull: "0.0 erase (.vsa) | NoMres R6: -0.0121 KL" },
     { name: "05 / Option-B Cold Layers", geom: "Sparse Cold [11,19,27] • max=256", memOptB: "873 MB @64k (-58.4%)", memFull: "~150 MB flat all contexts" },
-    { name: "06 / Disk .vsa + Exact Forget", geom: "Cosine router (33.6 ms) • Linear delta", memOptB: "4/4 recall • 0.0 erase err", memFull: "4/4 recall • 0.0 erase err" }
+    { name: "06 / Disk .vsa + Exact Forget", geom: "Attractor-key + Cosine router • Linear delta", memOptB: "4/4 recall • 0.0 erase err", memFull: "4/4 recall • 0.0 erase err" },
+    { name: "07 / Bolt-3.3 4x32 Tier-2 + Pinned DMA", geom: "4x32-tok [kmin,kmax] • vol4/vol1 = 0.58", memOptB: "-42% box vol • non_blocking DMA", memFull: "-42% box vol • non_blocking DMA" },
+    { name: "08 / Bolt-3.3 Native AVX-512F CPU", geom: "Split-half Q4_0/Q8_0 + FusedSwiGLUMLP", memOptB: "18.96 tok/s Q4_0 • 60.25 prefill", memFull: "18.96 tok/s Q4_0 • 60.25 prefill" }
   ];
 
   function setStep(idx) {
-    activeStep = Math.max(0, Math.min(5, idx));
+    activeStep = Math.max(0, Math.min(7, idx));
     stepCards.forEach((c, i) => c.classList.toggle("is-active", i === activeStep));
     stepPills.forEach((p, i) => p.classList.toggle("active", i === activeStep));
     const meta = STAGE_META[activeStep];
@@ -399,11 +401,15 @@
     ctx.font = "700 11px 'JetBrains Mono', monospace";
     const titles = [
       "UNBOUNDED O(N) SOFTMAX KV CACHE STACKING",
-      "UNIFIED BUFFER + C=128 DOUBLE-BUFFERED CHUNK STREAM",
-      "COSINE MERGE (>=0.94 K, >=0.88 V) -> S=128 ATTRACTORS",
-      "GERSHGORIN NORMALIZED DELTA WRITES -> M_res [8 x 128 x 128]",
-      useOptionB ? "OPTION-B: 32 PURE O(1) + 4 SPARSE COLD [14,19,24,29]" : "PURE O(1) BOLT-3: ALL 36 LAYERS BOUNDED (~150 MB FLAT)",
-      "BOLT3MEMORYBANK: .VSA CARTRIDGE ROUTE + EXACT FORGET()"
+      "UNIFIED BUFFER + 6C LOCAL RING + CUDA GRAPH STREAM",
+      "TRI-PARTITIONED ATTRACTORS: S_hh(64) + S_land(48) + S_proto(16)",
+      "GERSHGORIN NORMALIZED DELTA WRITES -> M_res [HKV x HD x HD]",
+      useOptionB
+        ? (activeModelKey === "qwen35" ? "OPTION-B: 24 GDN + 5 O(1) + 3 COLD [11,19,27]" : "OPTION-B: 32 PURE O(1) + 4 SPARSE COLD [14,19,24,29]")
+        : "PURE O(1) BOLT-3: ALL LAYERS BOUNDED (~169 MB FLAT)",
+      "BOLT3MEMORYBANK: ATTRACTOR-KEY .VSA ROUTE + EXACT FORGET()",
+      "BOLT-3.3: 4x32-TOK SUB-BLOCK [kmin,kmax] + PINNED ASYNC DMA",
+      "BOLT-3.3: NATIVE AVX-512F / AVX2+FMA Q4_0 + FUSED SWIGLU CPU"
     ];
     ctx.fillText(titles[stage], pad, 24);
 
@@ -465,44 +471,64 @@
       }
       ctx.globalAlpha = 1;
     } else if (stage === 2) {
-      // Diversity Attractors: tokens flowing into attractor mosaic, merging or evicting
-      const leftW = Math.floor((w - pad * 2) * 0.34);
-      const rightX = pad + leftW + 46;
+      // Upgraded Tri-Partitioned Attractor Bank: S_hh(64) + S_land(48) + S_proto(16)
+      const leftW = Math.floor((w - pad * 2) * 0.30);
+      const rightX = pad + leftW + 52;
       const rightW = w - pad - rightX;
 
-      drawBox(ctx, pad, 56, leftW, h - 96, FLAME[2], "#0e0e16", "EVICTING PREV CHUNK", "128 RoPE-raw keys");
-      drawBox(ctx, rightX, 56, rightW, h - 96, FLAME[3], "#0e0e16", "ATTRACTOR BANK (S=128)", "ak, av, mass, pm, util");
-
-      // Draw pixel attractors on right
-      const cols = 8;
-      const rows = 8;
-      const cell = Math.min(26, Math.floor((rightW - 28) / cols));
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const i = r * cols + c;
-          const actPulse = Math.sin(phase * 1.4 + i * 0.7) * 0.5 + 0.5;
-          const massHot = (i % 7 === 0);
-          ctx.fillStyle = massHot ? FLAME[4] : FLAME[Math.min(3, Math.floor(actPulse * 3.8))];
-          ctx.globalAlpha = massHot ? 0.95 : 0.25 + 0.55 * actPulse;
-          ctx.fillRect(rightX + 14 + c * cell, 110 + r * cell, cell - 4, cell - 4);
-        }
+      drawBox(ctx, pad, 52, leftW, h - 84, FLAME[2], "#0e0e16", "EVICTING CHUNK", "128 pre-RoPE K,V");
+      // Draw incoming token bars in left box
+      for (let i = 0; i < 12; i++) {
+        const y0 = 104 + i * 16;
+        if (y0 > h - 76) break;
+        const pulse = Math.sin(phase * 2.2 - i * 0.5) * 0.5 + 0.5;
+        ctx.fillStyle = i % 3 === 0 ? FLAME[1] : (i % 3 === 1 ? FLAME[4] : FLAME[2]);
+        ctx.globalAlpha = 0.25 + 0.65 * pulse;
+        ctx.fillRect(pad + 12, y0, (leftW - 24) * (0.45 + 0.5 * pulse), 9);
       }
       ctx.globalAlpha = 1;
+      ctx.fillStyle = "#9b958b";
+      ctx.font = "400 10px 'JetBrains Mono', monospace";
+      ctx.fillText("cos>=0.90 -> S_proto", pad + 10, h - 52);
+      ctx.fillText("novelty   -> S_land", pad + 10, h - 38);
 
-      // Animate merging / evicting token blocks across gap
-      for (let k = 0; k < 5; k++) {
-        const prog = ((phase * 0.55 + k * 0.2) % 1);
-        const px = pad + leftW - 14 + prog * (rightX - (pad + leftW) + 28);
-        const py = 120 + k * 42 + Math.sin(prog * Math.PI) * -14;
-        const merged = k % 2 === 0;
-        ctx.fillStyle = merged ? FLAME[4] : FLAME[0];
-        ctx.fillRect(px, py, 12, 12);
-        if (k === 0) {
-          ctx.fillStyle = "#f3efe6";
-          ctx.font = "400 10px 'JetBrains Mono', monospace";
-          ctx.fillText("merge >=0.94 -> mass+=1", pad + 12, h - 54);
-          ctx.fillText("evict score_j -> M_res", pad + 12, h - 38);
+      // Three distinct attractor bands on right
+      const bands = [
+        { lbl: "S_hh (64) — Heavy-Hitters", sub: "obs_hit top-k • hh_decay=0.92", col: FLAME[1], y: 52, bh: Math.floor((h - 104) * 0.42), n: 16 },
+        { lbl: "S_land (48) — Anti-Redundant Landmarks", sub: "(1 - best_p) / sqrt(intra_cnt)", col: FLAME[4], y: 52 + Math.floor((h - 104) * 0.42) + 8, bh: Math.floor((h - 104) * 0.34), n: 12 },
+        { lbl: "S_proto (16) — Prototypes + kappa*log(mass)", sub: "un-smeared centroid • mass += hits", col: FLAME[2], y: 52 + Math.floor((h - 104) * 0.76) + 16, bh: Math.floor((h - 104) * 0.24), n: 8 }
+      ];
+      bands.forEach((bd, bi) => {
+        drawBox(ctx, rightX, bd.y, rightW, bd.bh, bd.col, "#0e0e16", bd.lbl, bd.sub);
+        const slotW = (rightW - 24) / bd.n;
+        for (let s = 0; s < bd.n; s++) {
+          const p = Math.sin(phase * 1.9 + bi * 2.1 + s * 0.65) * 0.5 + 0.5;
+          const barH = Math.max(6, (bd.bh - 48) * (0.28 + 0.72 * p));
+          ctx.fillStyle = bd.col;
+          ctx.globalAlpha = 0.28 + 0.68 * p;
+          ctx.fillRect(rightX + 12 + s * slotW, bd.y + bd.bh - 8 - barH, Math.max(3, slotW - 3), barH);
         }
+        ctx.globalAlpha = 1;
+      });
+
+      // Animated curved token particles routing into their exact partition
+      for (let k = 0; k < 6; k++) {
+        const prog = ((phase * 0.6 + k * 0.17) % 1);
+        const target = bands[k % 3];
+        const sx = pad + leftW;
+        const sy = 115 + (k % 4) * 34;
+        const ex = rightX;
+        const ey = target.y + target.bh * 0.55;
+        const mx = (sx + ex) * 0.5;
+        const my = (sy + ey) * 0.5 - 18 * Math.sin(prog * Math.PI);
+        const u = 1 - prog;
+        const px = u * u * sx + 2 * u * prog * mx + prog * prog * ex;
+        const py = u * u * sy + 2 * u * prog * my + prog * prog * ey;
+        ctx.fillStyle = target.col;
+        ctx.shadowColor = target.col;
+        ctx.shadowBlur = 8;
+        ctx.fillRect(px - 5, py - 5, 10, 10);
+        ctx.shadowBlur = 0;
       }
     } else if (stage === 3) {
       // Gershgorin M_res square matrix grid
@@ -583,7 +609,7 @@
         ctx.strokeStyle = "rgba(255,255,255,0.2)";
         ctx.strokeRect(pad + 14, barY + 62, maxBarW - 28, 16);
       }
-    } else {
+    } else if (stage === 5) {
       // Stage 5: .vsa cartridge routing + forget
       const carts = ["orion.vsa", "hemlock.vsa", "vanguard.vsa", "chronos.vsa"];
       const hitIdx = Math.floor((phase * 0.45) % 4);
@@ -603,6 +629,107 @@
       const barW = (w - pad * 2 - 40) * (subPhase < 1 ? subPhase : 2 - subPhase);
       ctx.fillStyle = subPhase < 1 ? OK_GREEN : FLAME[0];
       ctx.fillRect(pad + 20, boxY + 68, Math.max(4, barW), 14);
+    } else if (stage === 6) {
+      // Bolt-3.3 Stage 07: 4x32-tok Sub-Block [kmin, kmax] vs Coarse 128-tok + Pinned Async DMA
+      const halfW = Math.floor((w - pad * 2 - 18) * 0.5);
+      const topH = Math.floor((h - 108) * 0.56);
+
+      // Left: Coarse 128-tok single bounding box (loose, false positive)
+      drawBox(ctx, pad, 48, halfW, topH, "rgba(248,81,73,0.65)", "#0e0d14",
+        "LEGACY 1x128-TOK BOX (LOOSE)", "RoPE rotation inflates box -> false hit");
+      ctx.strokeStyle = "rgba(248,81,73,0.85)";
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(pad + 18, 96, halfW - 36, topH - 64);
+      ctx.setLineDash([]);
+      // Rotating key dots inside coarse box
+      for (let i = 0; i < 16; i++) {
+        const ang = (i / 16) * Math.PI * 1.4 + phase * 0.3;
+        const kx = pad + halfW * 0.5 + Math.cos(ang) * (halfW * 0.34);
+        const ky = 96 + (topH - 64) * 0.5 + Math.sin(ang) * ((topH - 64) * 0.36);
+        ctx.fillStyle = "rgba(79,139,255,0.85)";
+        ctx.fillRect(kx - 3, ky - 3, 6, 6);
+      }
+
+      // Right: Bolt-3.3 4x32-tok tight sub-boxes (42% tighter volume)
+      const rx = pad + halfW + 18;
+      drawBox(ctx, rx, 48, halfW, topH, FLAME[4], "#0e0e16",
+        "BOLT-3.3 4x32 SUB-BOXES (-42% VOL)", "vol4/vol1 = 0.58 • exact needle sub-box");
+      const activeSub = Math.floor((phase * 0.7) % 4);
+      const subW = Math.floor((halfW - 36) / 4);
+      for (let s = 0; s < 4; s++) {
+        const sx = rx + 14 + s * (subW + 3);
+        const sy = 100 + (s % 2) * 14;
+        const sh = Math.max(26, topH - 82);
+        const hit = s === activeSub;
+        ctx.fillStyle = hit ? "rgba(255, 217, 61, 0.22)" : "rgba(255, 130, 0, 0.08)";
+        ctx.fillRect(sx, sy, subW - 4, sh);
+        ctx.strokeStyle = hit ? FLAME[4] : FLAME[2];
+        ctx.lineWidth = hit ? 2 : 1;
+        ctx.strokeRect(sx, sy, subW - 4, sh);
+        ctx.fillStyle = hit ? FLAME[4] : "#9b958b";
+        ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+        ctx.fillText(`sub${s}`, sx + 5, sy + 14);
+        if (hit) ctx.fillText("HIT", sx + 5, sy + sh - 6);
+      }
+
+      // Bottom: Pinned Host RAM -> non_blocking=True DMA -> GPU Exact LogSumExp Merge
+      const dmaY = 48 + topH + 16;
+      const dmaH = h - dmaY - 22;
+      drawBox(ctx, pad, dmaY, w - pad * 2, dmaH, OK_GREEN, "#0c1012",
+        "PINNED HOST RAM -> non_blocking=True H2D DMA -> EXACT LOGSUMEXP MERGE",
+        "Zero page-lock stalls • topk=8 cold blocks merged with Tier-1 GPU state");
+      const laneW = w - pad * 2 - 36;
+      for (let p = 0; p < 7; p++) {
+        const prog = ((phase * 0.9 + p / 7) % 1);
+        const px = pad + 18 + prog * laneW;
+        ctx.fillStyle = p % 2 === 0 ? OK_GREEN : FLAME[4];
+        ctx.shadowColor = ctx.fillStyle;
+        ctx.shadowBlur = 7;
+        ctx.fillRect(px, dmaY + dmaH - 22, 16, 8);
+        ctx.shadowBlur = 0;
+      }
+    } else {
+      // Bolt-3.3 Stage 08: Native AVX-512F / AVX2+FMA Split-Half Q4_0 + FusedSwiGLUMLP
+      const topH = Math.floor((h - 102) * 0.50);
+      drawBox(ctx, pad, 48, w - pad * 2, topH, FLAME[3], "#0d0d14",
+        "SPLIT-HALF Q4_0 (16B -> 32 NIBBLES) -> 16-WIDE AVX-512F FMA + FUSED SWIGLU",
+        "_mm512_cvtepi8_epi32 -> _mm512_fmadd_ps  |  gate_proj + up_proj fused into 1 GEMV");
+      // Animated 16 AVX-512F SIMD lanes pulsing
+      const lanes = 16;
+      const lw = (w - pad * 2 - 28) / lanes;
+      for (let i = 0; i < lanes; i++) {
+        const pulse = Math.sin(phase * 3.0 - i * 0.35) * 0.5 + 0.5;
+        const lh = Math.max(10, (topH - 64) * (0.25 + 0.75 * pulse));
+        ctx.fillStyle = FLAME[Math.min(4, Math.floor(pulse * 4.9))];
+        ctx.globalAlpha = 0.3 + 0.68 * pulse;
+        ctx.fillRect(pad + 14 + i * lw, 48 + topH - 12 - lh, Math.max(4, lw - 4), lh);
+      }
+      ctx.globalAlpha = 1;
+
+      // Bottom: Live Llama-3.2-3B CPU Throughput Comparison Bars
+      const botY = 48 + topH + 14;
+      const botH = h - botY - 22;
+      drawBox(ctx, pad, botY, w - pad * 2, botH, OK_GREEN, "#0c0f12",
+        "VERIFIED CPU DECODE (Llama-3.2-3B-Instruct, 12-16 Threads, Native OpenMP)",
+        "int4 Q4_0: 18.96 tok/s (60.25 prefill) | int8 Q8_0: 14.74 | bf16: 11.62");
+      const modes = [
+        { lbl: "int4 Q4_0 (6.1G)", tps: 18.96, max: 22, col: OK_GREEN },
+        { lbl: "int8 Q8_0 (7.5G)", tps: 14.74, max: 22, col: FLAME[4] },
+        { lbl: "bf16 oneDNN (9.5G)", tps: 11.62, max: 22, col: FLAME[2] }
+      ];
+      const maxBW = w - pad * 2 - 190;
+      modes.forEach((m, idx) => {
+        const y = botY + 52 + idx * 22;
+        if (y + 12 > botY + botH - 4) return;
+        const anim = 0.92 + 0.08 * Math.sin(phase * 1.8 + idx);
+        ctx.fillStyle = "#f3efe6";
+        ctx.font = "600 10px 'JetBrains Mono', monospace";
+        ctx.fillText(m.lbl, pad + 14, y + 9);
+        ctx.fillStyle = m.col;
+        ctx.fillRect(pad + 150, y, Math.max(8, (m.tps / m.max) * maxBW * anim), 11);
+        ctx.fillStyle = "#f3efe6";
+        ctx.fillText(`${m.tps.toFixed(2)} tok/s`, pad + 156 + (m.tps / m.max) * maxBW * anim, y + 9);
+      });
     }
   }
 

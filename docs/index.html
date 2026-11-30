@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bolt-3 Dual-Field Attention — Qwen3.5-4B & Qwen3-4B Bounded-State Retrofit</title>
+  <title>Bolt-3.3 Dual-Field Attention — Bounded-State GPU + Native AVX-512 CPU Retrofit</title>
   <meta name="description" content="Scroll-driven interactive walkthrough of Bolt-3 Dual-Field Attention: Attention Sinks, Diversity Attractors, Gershgorin M_res, GatedDeltaNet Hybrid Preservation, Option-B Cold-Armed Layers, and Disk .vsa Cartridges.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 5 5' shape-rendering='crispEdges'%3E%3Crect width='5' height='5' fill='%230c0c0e'/%3E%3Crect x='2' y='0' width='2' height='1' fill='%23ffd93d'/%3E%3Crect x='1' y='1' width='2' height='1' fill='%23ffaf00'/%3E%3Crect x='0' y='2' width='5' height='1' fill='%23ff8200'/%3E%3Crect x='2' y='3' width='2' height='1' fill='%23fa500f'/%3E%3Crect x='1' y='4' width='1' height='1' fill='%23e10500'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -39,7 +39,7 @@
       </div>
       <h1>Streaming Dual-Field Memory for <span class="flame">Bounded-State LLMs</span>.</h1>
       <p class="hero-lead" id="hero-lead">
-        Scroll through how <strong>Bolt-3</strong> retrofits both hybrid models like <code>Qwen/Qwen3.5-4B</code> and dense Transformers like <code>Qwen/Qwen3-4B</code> into bounded-memory recurrent architectures combining Attention Sinks, Diversity Softmax Attractors, Gershgorin Delta Memory (<code>M_res</code>), and sparse Option-B Cold-Armed retrieval.
+        Scroll through how <strong>Bolt-3.3</strong> retrofits hybrid models (<code>Qwen/Qwen3.5-4B</code>) and dense Transformers (<code>Qwen/Qwen3-4B</code>, <code>meta-llama/Llama-3.2-3B-Instruct</code>) into bounded-memory architectures with Tri-Partitioned Attractors, 4&times;32-token Sub-Block Tier-2 Digests, Pinned Async DMA, and a Native AVX-512F/AVX2+FMA CPU Engine (<code>18.96 tok/s</code> Q4_0).
       </p>
       <div class="hero-actions">
         <a href="#walkthrough" class="btn btn-primary">Explore Scroll Walkthrough &darr;</a>
@@ -100,6 +100,8 @@
             <button class="step-pill" data-step="3">04 M_res</button>
             <button class="step-pill" data-step="4">05 Cold-B</button>
             <button class="step-pill" data-step="5">06 .vsa</button>
+            <button class="step-pill" data-step="6">07 Tier-2 4&times;32</button>
+            <button class="step-pill" data-step="7">08 CPU SIMD</button>
           </div>
           <div class="mode-toggle" title="Toggle Option-B Cold-Armed vs Pure O(1)">
             <button class="mode-btn active" id="mode-optb">Option-B [14,19,24,29]</button>
@@ -176,6 +178,24 @@
             <code>Bolt3MemoryBank</code> pre-encodes external documents into disk <code>.vsa</code> cartridges and routes queries by normalized embedding cosine similarity (<code>37.44 ms</code> avg route, <code>100%</code> recall on <code>4/4</code> benchmarks). Because updates to <code>M_res</code> are linear delta traces, <code>forget()</code> subtracts <code>gamma^k * delta</code> with <code>0.0</code> algebraic residual.
           </p>
           <div class="eq-box">states[li] &larr; states[li] - (gamma_delta ** n_res_steps) * delta &nbsp;(res = 0.0)</div>
+        </article>
+
+        <article class="step-card" data-step="6">
+          <div class="step-num">STAGE 07 &bull; BOLT-3.3 SUB-BLOCK TIER-2 DIGESTS &amp; PINNED DMA</div>
+          <h3>4&times;32-Token Sub-Boxes (<code>42%</code> Tighter) + Async Pinned Paging</h3>
+          <p>
+            RoPE rotates keys across a 128-token block, loosening coarse single-box <code>[kmin, kmax]</code> bounds. Bolt-3.3 splits every cold/Tier-2 block into <code>4</code> tight 32-token sub-boxes (<code>vol4/vol1 = 0.58</code>, backward-compatible with 4D digests) to cut false positives in <code>topk=8</code> retrieval with zero retraining, while <code>_Tier2BlockStore</code> pins host RAM blocks and issues <code>non_blocking=True</code> H2D DMA transfers.
+          </p>
+          <div class="eq-box">kmin/kmax: (B, HKV, N_blk, 4, HD) &nbsp;|&nbsp; ub = max_sub(q+ &middot; kmax + q- &middot; kmin)</div>
+        </article>
+
+        <article class="step-card" data-step="7">
+          <div class="step-num">STAGE 08 &bull; BOLT-3.3 NATIVE AVX-512F / AVX2+FMA CPU ENGINE</div>
+          <h3><code>18.96 tok/s</code> CPU Decode via Split-Half <code>Q4_0</code> + Fused SwiGLU</h3>
+          <p>
+            <code>bolt3/cpu_engine.py</code> auto-compiles native C++/OpenMP SIMD kernels with explicit AVX-512F &amp; AVX2+FMA split-half <code>Q4_0</code> (<code>int4</code>) and <code>Q8_0</code> (<code>int8</code>) GEMV/GEMM plus <code>FusedSwiGLUMLP</code> (fusing <code>gate_proj + up_proj</code> into 1 GEMV). On <code>meta-llama/Llama-3.2-3B-Instruct</code> (12 threads), <code>int4</code> hits <strong>18.96 tok/s decode</strong> &amp; <strong>60.25 tok/s prefill</strong> (<code>3.81e-6</code> vs PyTorch dequant), with <code>int8</code> at <strong>14.74 tok/s</strong> and <code>bf16</code> at <strong>11.62 tok/s</strong>.
+          </p>
+          <div class="eq-box">python -m bolt3 serve --ckpt model.pth --cpu --cpu-dtype int4 &nbsp;|&nbsp; bolt3 cpubench</div>
         </article>
       </div>
     </div>
@@ -299,6 +319,28 @@
           <a href="https://huggingface.co/rikkathree/bolt-qwen3-4b" target="_blank" rel="noopener" class="btn">HuggingFace Repo &nearr;</a>
         </div>
       </article>
+
+      <article class="model-card" id="card-llama32">
+        <div class="model-card-head">
+          <div>
+            <span class="badge-new">BOLT-3.3 &bull; NON-QWEN LLAMA-3</span>
+            <h3>Bolt-3.3 (Llama-3.2-3B Option-B)</h3>
+          </div>
+          <span class="model-arch-tag">24 Pure O(1) + 4 Cold (auto4)</span>
+        </div>
+        <p class="model-desc">
+          Non-Qwen donor retrofit of <code>meta-llama/Llama-3.2-3B-Instruct</code> (28-layer Llama-3 GQA, 128k RoPE scaling) showcasing Bolt-3.3 4&times;32-tok sub-block Tier-2 digests and native AVX-512F/AVX2+FMA CPU inference.
+        </p>
+        <div class="model-metrics">
+          <div><div class="ld-label">CPU Q4_0 Decode</div><div class="ld-val">18.96 tok/s</div></div>
+          <div><div class="ld-label">CPU Q4_0 Prefill</div><div class="ld-val">60.25 tok/s</div></div>
+          <div><div class="ld-label">Init Val PPL</div><div class="ld-val">1.026&times; Donor</div></div>
+          <div><div class="ld-label">Sub-Block Vol</div><div class="ld-val">-42% tighter</div></div>
+        </div>
+        <div class="model-card-actions">
+          <a href="https://huggingface.co/rikkathree/bolt3.3-llama3.2-3b" target="_blank" rel="noopener" class="btn btn-primary">HuggingFace Repo &nearr;</a>
+        </div>
+      </article>
     </div>
   </section>
 
@@ -319,7 +361,9 @@ python -m bolt3 test</pre>
         <div class="ld-label">02 / Benchmark &amp; Serve Checkpoint</div>
 <pre id="cli-serve-pre">python -m bolt3 scan --ckpt bolt3.1-qwen3.5-4b.pth
 python -m bolt3 benchmark --ckpt bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B
-python -m bolt3 serve --ckpt bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --port 8000 --tier2</pre>
+python -m bolt3 serve --ckpt bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --port 8000 --tier2
+python -m bolt3 serve --ckpt bolt33_llama32_3b_latest.pth --donor meta-llama/Llama-3.2-3B-Instruct --cpu --cpu-dtype int4
+python -m bolt3 cpubench --ckpt bolt33_llama32_3b_latest.pth --dtypes int4,int8,bf16</pre>
       </div>
     </div>
   </section>
@@ -328,7 +372,7 @@ python -m bolt3 serve --ckpt bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --po
     <span>BOLT-3 ATTENTION &bull; PURE PYTORCH BOUNDED-STATE RETROFIT</span>
     <div class="footer-right">
       <span id="footer-links">GITHUB: Rikka3/bolt_attention (bolt3) &bull; HF: rikkathree/bolt-qwen3.5-4b &amp; bolt-qwen3-4b</span>
-      <button type="button" class="changelog-btn" id="changelog-btn" aria-haspopup="dialog" aria-controls="changelog-modal">Changelog (Bolt-2 &rarr; 3.2)</button>
+      <button type="button" class="changelog-btn" id="changelog-btn" aria-haspopup="dialog" aria-controls="changelog-modal">Changelog (Bolt-2 &rarr; 3.3)</button>
     </div>
   </footer>
 
@@ -336,10 +380,24 @@ python -m bolt3 serve --ckpt bolt3.1-qwen3.5-4b.pth --donor Qwen/Qwen3.5-4B --po
     <div class="cl-backdrop" id="cl-backdrop"></div>
     <div class="cl-sheet">
       <div class="cl-head">
-        <h3 id="cl-title">Evolution Changelog: Bolt-2 &rarr; Bolt-3 &rarr; Bolt-3.0.5 &rarr; Bolt-3.1 &rarr; Bolt-3.2</h3>
+        <h3 id="cl-title">Evolution Changelog: Bolt-2 &rarr; Bolt-3 &rarr; Bolt-3.0.5 &rarr; Bolt-3.1 &rarr; Bolt-3.2 &rarr; Bolt-3.3</h3>
         <button type="button" class="cl-close" id="cl-close" aria-label="Close changelog">ESC / Close</button>
       </div>
       <div class="cl-body">
+        <section class="cl-era">
+          <div class="cl-era-hdr">
+            <span class="cl-era-tag">BOLT-3.3 &bull; 4&times;32 SUB-BLOCK TIER-2 + NATIVE AVX-512F CPU ENGINE</span>
+            <span class="cl-era-date">2026-11-30 &bull; 523bb4a..ee37a64 &bull; Llama-3.2-3B + CPU SIMD</span>
+          </div>
+          <h4>Tighter Tier-2 Interval Digests, Pinned Async DMA, &amp; Fast CPU Inference</h4>
+          <ul class="cl-list">
+            <li><strong>4&times;32-Token Sub-Block Digests (<code>bolt3/attention.py</code>):</strong> Splits every 128-token cold/Tier-2 block into 4 tight 32-token <code>[kmin, kmax]</code> sub-boxes (<code>vol4/vol1 = 0.58</code>, 42% tighter interval volume, backward-compatible with 4D digests) with zero retraining.</li>
+            <li><strong>Pinned Async Tier-2 DMA:</strong> <code>_Tier2BlockStore</code> pins host-RAM cold blocks (<code>pin_memory()</code>) and issues <code>non_blocking=True</code> transfers in <code>fetch()</code>.</li>
+            <li><strong>Native OpenMP AVX-512F / AVX2+FMA CPU Engine (<code>bolt3/cpu_engine.py</code>):</strong> Auto-compiled split-half <code>Q4_0</code> (<code>int4</code>) and <code>Q8_0</code> (<code>int8</code>) GEMV/GEMM kernels + <code>FusedSwiGLUMLP</code> + <code>malloc_trim(0)</code>. On <code>meta-llama/Llama-3.2-3B-Instruct</code> (12 threads): <strong><code>18.96 tok/s</code></strong> decode / <strong><code>60.25 tok/s</code></strong> prefill in <code>int4</code> (<code>3.81e-6</code> vs PyTorch dequant), <strong><code>14.74 tok/s</code></strong> in <code>int8</code>, <strong><code>11.62 tok/s</code></strong> in <code>bf16</code>.</li>
+            <li><strong>Non-Qwen Retrofit &amp; Semantic Cartridges:</strong> Converted &amp; launched Stage-2 KD healing for <code>meta-llama/Llama-3.2-3B-Instruct</code> (<code>rikkathree/bolt3.3-llama3.2-3b</code>) and added normalized <code>S_land</code>/<code>S_hh</code> attractor-key signatures to <code>Bolt3MemoryBank</code>.</li>
+          </ul>
+        </section>
+
         <section class="cl-era">
           <div class="cl-era-hdr">
             <span class="cl-era-tag">BOLT-3.2 &bull; EQUAL-BYTE BASELINES &amp; COMPONENT ABLATIONS</span>
