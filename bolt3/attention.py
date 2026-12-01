@@ -55,9 +55,11 @@ class _Tier2BlockStore:
         base_dir: str | Path | None = None,
         cache_blocks: int = 128,
         session_dir: Path | None = None,
+        quantize: str = "none",
     ):
         self.layer_idx = int(layer_idx)
         self.cache_blocks = max(0, int(cache_blocks))
+        self.quantize = str(quantize or "none").lower()
         self.base_dir = Path(base_dir) if base_dir is not None else None
         self.session_dir = session_dir
         if self.base_dir is not None and self.session_dir is None:
@@ -79,11 +81,52 @@ class _Tier2BlockStore:
         while len(self._lru) > self.cache_blocks:
             self._lru.popitem(last=False)
 
+    @staticmethod
+    def _quantize_kv_int8(x: torch.Tensor, group_size: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        hd = orig_shape[-1]
+        xg = x.float().reshape(*orig_shape[:-1], hd // group_size, group_size)
+        sc = (xg.abs().amax(dim=-1) / 127.0).clamp_min(1e-7).to(torch.float16)
+        q = torch.round(xg / sc.float().unsqueeze(-1)).clamp(-127, 127).to(torch.int8).reshape(orig_shape)
+        return q.contiguous(), sc.contiguous()
+
+    @staticmethod
+    def _dequantize_kv_int8(q: torch.Tensor, sc: torch.Tensor, dtype: torch.dtype, group_size: int = 32) -> torch.Tensor:
+        orig_shape = q.shape
+        hd = orig_shape[-1]
+        qg = q.view(*orig_shape[:-1], hd // group_size, group_size).to(dtype)
+        return (qg * sc.to(dtype).unsqueeze(-1)).reshape(orig_shape)
+
     def append(self, ok_p: torch.Tensor, ok_v: torch.Tensor, ok_m: torch.Tensor) -> int:
         idx = self.n_blocks
+        m_cpu = ok_m.detach().cpu().bool().contiguous()
+        if self.quantize == "int8" and ok_p.shape[-1] % 32 == 0:
+            kq, ks = self._quantize_kv_int8(ok_p.detach())
+            vq, vs = self._quantize_kv_int8(ok_v.detach())
+            k_cpu, ks_cpu = kq.cpu().contiguous(), ks.cpu().contiguous()
+            v_cpu, vs_cpu = vq.cpu().contiguous(), vs.cpu().contiguous()
+            if self.layer_dir is None and torch.cuda.is_available():
+                try:
+                    k_cpu, ks_cpu = k_cpu.pin_memory(), ks_cpu.pin_memory()
+                    v_cpu, vs_cpu = v_cpu.pin_memory(), vs_cpu.pin_memory()
+                    m_cpu = m_cpu.pin_memory()
+                except RuntimeError:
+                    pass
+            item = (k_cpu, v_cpu, m_cpu, ks_cpu, vs_cpu)
+            if self.layer_dir is not None:
+                p = self.layer_dir / f"blk_{idx:05d}.vsa"
+                tmp = p.with_suffix(".vsa.tmp")
+                torch.save({"k": k_cpu, "v": v_cpu, "m": m_cpu, "ks": ks_cpu, "vs": vs_cpu}, tmp, _use_new_zipfile_serialization=False)
+                os.replace(tmp, p)
+                self._paths.append(p)
+                self._lru_put(idx, item)
+            else:
+                self._cpu_blocks.append(item)
+            self.n_blocks += 1
+            return idx
+
         k_cpu = ok_p.detach().cpu().contiguous()
         v_cpu = ok_v.detach().cpu().contiguous()
-        m_cpu = ok_m.detach().cpu().bool().contiguous()
         if self.layer_dir is None and torch.cuda.is_available():
             try:
                 k_cpu = k_cpu.pin_memory()
@@ -105,7 +148,8 @@ class _Tier2BlockStore:
         return idx
 
     def fetch(self, idxs: list[int], device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        ks, vs, ms = [], [], []
+        ks, vs, ms, ksc, vsc = [], [], [], [], []
+        is_q = False
         for idx in idxs:
             if self.layer_dir is not None:
                 hit = self._lru.get(idx)
@@ -113,18 +157,34 @@ class _Tier2BlockStore:
                     self._lru.move_to_end(idx)
                 else:
                     d = torch.load(self._paths[idx], map_location="cpu", weights_only=False)
-                    hit = (d["k"], d["v"], d["m"])
+                    hit = (d["k"], d["v"], d["m"], d["ks"], d["vs"]) if "ks" in d else (d["k"], d["v"], d["m"])
                     self._lru_put(idx, hit)
-                k_c, v_c, m_c = hit
             else:
-                k_c, v_c, m_c = self._cpu_blocks[idx]
-            ks.append(k_c)
-            vs.append(v_c)
-            ms.append(m_c)
+                hit = self._cpu_blocks[idx]
+            if len(hit) == 5:
+                is_q = True
+                ks.append(hit[0]); vs.append(hit[1]); ms.append(hit[2]); ksc.append(hit[3]); vsc.append(hit[4])
+            else:
+                ks.append(hit[0]); vs.append(hit[1]); ms.append(hit[2])
         nb = device.type == "cuda"
         k_s = torch.stack(ks, dim=2)
         v_s = torch.stack(vs, dim=2)
         m_s = torch.stack(ms, dim=2)
+        if is_q:
+            ks_s = torch.stack(ksc, dim=2)
+            vs_s = torch.stack(vsc, dim=2)
+            if nb:
+                try:
+                    k_s, v_s, m_s = k_s.pin_memory(), v_s.pin_memory(), m_s.pin_memory()
+                    ks_s, vs_s = ks_s.pin_memory(), vs_s.pin_memory()
+                except RuntimeError:
+                    pass
+            k_q = k_s.to(device=device, non_blocking=nb)
+            v_q = v_s.to(device=device, non_blocking=nb)
+            k_t = self._dequantize_kv_int8(k_q, ks_s.to(device=device, non_blocking=nb), dtype)
+            v_t = self._dequantize_kv_int8(v_q, vs_s.to(device=device, non_blocking=nb), dtype)
+            m_t = m_s.to(device=device, dtype=torch.bool, non_blocking=nb)
+            return k_t, v_t, m_t
         if nb:
             try:
                 k_s = k_s.pin_memory()
@@ -670,7 +730,11 @@ class Bolt3Attn(nn.Module):
 
     @staticmethod
     def _interval_topk_indices(
-        qp5: torch.Tensor, kmin: torch.Tensor, kmax: torch.Tensor, topk: int
+        qp5: torch.Tensor,
+        kmin: torch.Tensor,
+        kmax: torch.Tensor,
+        topk: int,
+        att_boost: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if kmin.ndim == 5:
             # Bolt-3.3 fine-grained sub-block digests: kmin/kmax (b, hkv, n_blk, n_sub, hd)
@@ -679,10 +743,14 @@ class Bolt3Attn(nn.Module):
             kmax_f = kmax.float().reshape(b, hkv, 1, 1, n_blk * n_sub, hd)
             ub_sub = (qp5.clamp_min(0) * kmax_f + qp5.clamp_max(0) * kmin_f).sum(-1).amax(dim=2)
             ub = ub_sub.view(b, hkv, qp5.shape[3], n_blk, n_sub).amax(dim=-1)
+            if att_boost is not None:
+                ub = ub + att_boost
             return torch.topk(ub, k=topk, dim=-1, largest=True).indices
         kmax6 = kmax.float().unsqueeze(2).unsqueeze(2)
         kmin6 = kmin.float().unsqueeze(2).unsqueeze(2)
         ub = (qp5.clamp_min(0) * kmax6 + qp5.clamp_max(0) * kmin6).sum(-1).amax(dim=2)
+        if att_boost is not None:
+            ub = ub + att_boost
         return torch.topk(ub, k=topk, dim=-1, largest=True).indices
 
     @staticmethod
@@ -1342,6 +1410,7 @@ class Bolt3Decoder:
         self.tier2_topk = max(0, int(kwargs.get("tier2_topk", 0)))
         self.tier2_dir = kwargs.get("tier2_dir", None)
         self.tier2_cache_blocks = max(0, int(kwargs.get("tier2_cache_blocks", 128)))
+        self.tier2_quant = str(kwargs.get("tier2_quant", "none")).lower()
         t2_mc = kwargs.get("tier2_max_cold", None)
         self.tier2_max_cold = max(1, int(t2_mc)) if t2_mc is not None else None
         self._graph_runners: dict[tuple, _Bolt3GraphRunner] = {}
@@ -1856,6 +1925,7 @@ class Bolt3Decoder:
                                 li,
                                 base_dir=self.tier2_dir,
                                 cache_blocks=self.tier2_cache_blocks,
+                                quantize=self.tier2_quant,
                             )
                             sc["t2_store"] = store
                         store.append(ok_p, ok_v, ok_m)

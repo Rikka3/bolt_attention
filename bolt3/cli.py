@@ -143,6 +143,11 @@ def main(argv: list[str] | None = None):
         default=None,
         help="Optional GPU cold-block cap override on cold-armed layers when Tier-2 is active",
     )
+    p_serve.add_argument(
+        "--tier2-int8",
+        action="store_true",
+        help="Store Tier-2 cold KV blocks in group-32 INT8 (~1.88x smaller host/disk & PCIe payload)",
+    )
 
     p_cb = sub.add_parser("cpubench", help="Benchmark Bolt-3.3 CPU inference speed (tok/s) and RSS RAM")
     p_cb.add_argument("--ckpt", required=True, help="Path to Bolt-3 .pth checkpoint")
@@ -151,6 +156,14 @@ def main(argv: list[str] | None = None):
     p_cb.add_argument("--prompt-len", type=int, default=128)
     p_cb.add_argument("--gen-tokens", type=int, default=32)
     p_cb.add_argument("--threads", type=int, default=None)
+
+    p_ph = sub.add_parser("profile-heads", help="Zero-training offline per-KV-head retrieval profiler for any HF donor")
+    p_ph.add_argument("--donor", required=True, help="HuggingFace donor repo ID or local snapshot")
+    p_ph.add_argument("--seq-len", type=int, default=2048)
+    p_ph.add_argument("--local-window", type=int, default=512)
+    p_ph.add_argument("--top-layers", type=int, default=4)
+    p_ph.add_argument("--out", default=None, help="Optional JSON output path")
+    p_ph.add_argument("--hf-token", default=None)
 
     sub.add_parser("test", help="Run Bolt-3 parity, gradient, boundary, and cartridge test suite")
 
@@ -287,6 +300,7 @@ def main(argv: list[str] | None = None):
             tier2_topk=eff_t2_topk,
             tier2_dir=args.tier2_dir,
             tier2_max_cold=args.tier2_max_cold,
+            tier2_quant=("int8" if args.tier2_int8 else "none"),
         )
     elif args.cmd == "cpubench":
         from .cpu_engine import benchmark_cpu_model
@@ -298,6 +312,17 @@ def main(argv: list[str] | None = None):
             prompt_len=args.prompt_len,
             gen_tokens=args.gen_tokens,
             num_threads=args.threads,
+        )
+    elif args.cmd == "profile-heads":
+        from .head_profiler import profile_retrieval_heads
+
+        profile_retrieval_heads(
+            args.donor,
+            seq_len=args.seq_len,
+            local_window=args.local_window,
+            top_layers=args.top_layers,
+            out_json=args.out,
+            hf_token=args.hf_token,
         )
     elif args.cmd == "test":
         from .tests import run_all

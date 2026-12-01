@@ -201,9 +201,21 @@ void bolt3_gemm_q8_0(
             Y[m] = bias ? (acc + bias[m]) : acc;
         }
     } else {
-        #pragma omp parallel for collapse(2) schedule(static)
-        for (int n = 0; n < N; ++n) {
-            for (int m = 0; m < M; ++m) {
+        const int M4 = M & ~3;
+        #pragma omp parallel for schedule(static)
+        for (int mb = 0; mb < M4; mb += 4) {
+            for (int n = 0; n < N; ++n) {
+                const float* xn = X + (int64_t)n * K;
+                float* yn = Y + (int64_t)n * M + mb;
+                for (int r = 0; r < 4; ++r) {
+                    int m = mb + r;
+                    float acc = dot_q8_row(W + (int64_t)m * K, scales + (int64_t)m * n_groups, xn, n_groups, G);
+                    yn[r] = bias ? (acc + bias[m]) : acc;
+                }
+            }
+        }
+        for (int m = M4; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
                 float acc = dot_q8_row(W + (int64_t)m * K, scales + (int64_t)m * n_groups, X + (int64_t)n * K, n_groups, G);
                 Y[(int64_t)n * M + m] = bias ? (acc + bias[m]) : acc;
             }
@@ -228,9 +240,22 @@ void bolt3_gemm_q4_0(
             Y[m] = bias ? (acc + bias[m]) : acc;
         }
     } else {
-        #pragma omp parallel for collapse(2) schedule(static)
-        for (int n = 0; n < N; ++n) {
-            for (int m = 0; m < M; ++m) {
+        // 4xM cache-blocked prefill tiling: share X[n] in L1 across 4 output rows
+        const int M4 = M & ~3;
+        #pragma omp parallel for schedule(static)
+        for (int mb = 0; mb < M4; mb += 4) {
+            for (int n = 0; n < N; ++n) {
+                const float* xn = X + (int64_t)n * K;
+                float* yn = Y + (int64_t)n * M + mb;
+                for (int r = 0; r < 4; ++r) {
+                    int m = mb + r;
+                    float acc = dot_q4_row(Wp + (int64_t)m * half_K, scales + (int64_t)m * n_groups, xn, n_groups, G);
+                    yn[r] = bias ? (acc + bias[m]) : acc;
+                }
+            }
+        }
+        for (int m = M4; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
                 float acc = dot_q4_row(Wp + (int64_t)m * half_K, scales + (int64_t)m * n_groups, X + (int64_t)n * K, n_groups, G);
                 Y[(int64_t)n * M + m] = bias ? (acc + bias[m]) : acc;
             }

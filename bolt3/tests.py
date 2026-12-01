@@ -1132,6 +1132,68 @@ def test_bolt33_subblock_digests_and_cpu_engine():
     print(f"[bolt3.3 subblock+cpu]     vol4/vol1={vol4/vol1:.2f}  q8_err={err8:.4f}  q4_err={err4:.4f}  cpu_cos={cos:.5f}  native={info['native_openmp_simd']}")
 
 
+
+
+def test_bolt34_triton_gdn_flashbolt_and_int8_tier2():
+    """Bolt-3.4: Verify fused Triton GDN step, Flash-Bolt online-softmax decode, and INT8 Tier-2 KV."""
+    from .attention import _Tier2BlockStore
+    from .triton_bolt import HAS_TRITON, triton_bolt3_decode, triton_gdn_step
+
+    torch.manual_seed(34)
+    dev = _device()
+
+    # 1. INT8 group-32 Tier-2 BlockStore compression & dequant accuracy
+    store = _Tier2BlockStore(layer_idx=0, quantize="int8")
+    k_orig = torch.randn(1, 4, 128, 128, device=dev, dtype=torch.bfloat16)
+    v_orig = torch.randn(1, 4, 128, 128, device=dev, dtype=torch.bfloat16)
+    m_orig = torch.ones(1, 1, 128, device=dev, dtype=torch.bool)
+    idx = store.append(k_orig, v_orig, m_orig)
+    assert idx == 0
+    k_rec, v_rec, m_rec = store.fetch([0], device=dev, dtype=torch.bfloat16)
+    k_cos = float(torch.nn.functional.cosine_similarity(k_orig.float().reshape(-1), k_rec[:, :, 0].float().reshape(-1), dim=0).item())
+    v_cos = float(torch.nn.functional.cosine_similarity(v_orig.float().reshape(-1), v_rec[:, :, 0].float().reshape(-1), dim=0).item())
+    store.close()
+    assert k_cos > 0.999 and v_cos > 0.999, f"INT8 Tier-2 cosine too low: k={k_cos}, v={v_cos}"
+
+    # 2. Triton GDN step parity
+    rec1 = torch.randn(2, 8, 128, 128, device=dev, dtype=torch.float32) * 0.1
+    rec2 = rec1.clone()
+    q_t = torch.randn(2, 8, 128, device=dev, dtype=torch.float32) * 0.1
+    k_t = torch.randn(2, 8, 128, device=dev, dtype=torch.float32) * 0.1
+    v_t = torch.randn(2, 8, 128, device=dev, dtype=torch.float32) * 0.1
+    g_t = -torch.rand(2, 8, device=dev, dtype=torch.float32)
+    b_t = torch.sigmoid(torch.randn(2, 8, device=dev, dtype=torch.float32))
+
+    rec1.mul_(g_t.exp()[..., None, None])
+    kv_mem = (rec1 * k_t.unsqueeze(-1)).sum(dim=-2)
+    delta = (v_t - kv_mem) * b_t.unsqueeze(-1)
+    rec1.add_(k_t.unsqueeze(-1) * delta.unsqueeze(-2))
+    out_ref = (rec1 * q_t.unsqueeze(-1)).sum(dim=-2)
+
+    out_tri = triton_gdn_step(rec2, q_t, k_t, v_t, g_t, b_t)
+    gdn_err = float((out_ref - out_tri).abs().max().item())
+    state_err = float((rec1 - rec2).abs().max().item())
+    assert gdn_err < 1e-4 and state_err < 1e-4, f"Triton GDN mismatch: out={gdn_err}, state={state_err}"
+
+    # 3. Flash-Bolt online-softmax decode parity
+    qb = torch.randn(2, 16, 1, 128, device=dev, dtype=torch.bfloat16)
+    kb = torch.randn(2, 4, 320, 128, device=dev, dtype=torch.bfloat16)
+    vb = torch.randn(2, 4, 320, 128, device=dev, dtype=torch.bfloat16)
+    mb = torch.ones(2, 320, device=dev, dtype=torch.bool)
+    mb[:, 290:] = False
+    bb = torch.randn(2, 4, 320, device=dev, dtype=torch.float32) * 0.2
+    scale = 128 ** -0.5
+
+    y_tri = triton_bolt3_decode(qb, kb, vb, scale, mask=mb, bias=bb)
+    qg = qb.view(2, 4, 4, 1, 128).float()
+    sc = torch.matmul(qg, kb.float().unsqueeze(2).transpose(-1, -2)) * scale + bb.view(2, 4, 1, 1, 320)
+    sc = sc.masked_fill(~mb.view(2, 1, 1, 1, 320), float("-inf"))
+    y_ref = torch.matmul(torch.softmax(sc, dim=-1).to(vb.dtype), vb.unsqueeze(2)).view(2, 16, 1, 128)
+    fb_err = float((y_tri.float() - y_ref.float()).abs().max().item())
+    assert fb_err < 2e-2, f"Flash-Bolt decode mismatch: {fb_err}"
+    print(f"[bolt3.4 triton+t2int8]    triton={HAS_TRITON}  gdn_err={gdn_err:.2e}  fb_err={fb_err:.2e}  t2_int8_cos={min(k_cos,v_cos):.5f}")
+
+
 def run_all():
     print(f"Running Bolt-3 test suite on {_device()}...")
     test_forward_decode_parity()
@@ -1146,6 +1208,7 @@ def run_all():
     test_tier2_vsa_paging_and_serve_cli()
     test_swa_and_disable_mres_parity()
     test_bolt33_subblock_digests_and_cpu_engine()
+    test_bolt34_triton_gdn_flashbolt_and_int8_tier2()
     print("ALL BOLT-3 TESTS PASSED")
 
 

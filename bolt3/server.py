@@ -134,6 +134,7 @@ def run_server(
     tier2_topk: int = 0,
     tier2_dir: str | None = None,
     tier2_max_cold: int | None = None,
+    tier2_quant: str = "none",
 ):
     model, tokenizer, device = load_model_for_serving(
         ckpt_path,
@@ -148,6 +149,7 @@ def run_server(
         tier2_topk=tier2_topk,
         tier2_dir=tier2_dir,
         tier2_max_cold=tier2_max_cold,
+        tier2_quant=tier2_quant,
     )
     if tier2_topk > 0:
         t2_backend = f"disk:{tier2_dir}" if tier2_dir else "cpu-host"

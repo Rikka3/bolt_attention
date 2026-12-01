@@ -424,11 +424,9 @@ class GatedDeltaNet(nn.Module):
         beta_t = torch.sigmoid(self.in_proj_b(x).squeeze(1)).float()
         g_t = -self.A_log.float().exp() * F.softplus(self.in_proj_a(x).squeeze(1).float() + self.dt_bias.float())
 
-        rec_state.mul_(g_t.exp()[..., None, None])
-        kv_mem = (rec_state * k_t.unsqueeze(-1)).sum(dim=-2)
-        delta = (v_t - kv_mem) * beta_t.unsqueeze(-1)
-        rec_state.add_(k_t.unsqueeze(-1) * delta.unsqueeze(-2))
-        core = (rec_state * q_t.unsqueeze(-1)).sum(dim=-2)
+        from .triton_bolt import triton_gdn_step
+
+        core = triton_gdn_step(rec_state, q_t, k_t, v_t, g_t, beta_t)
 
         z = self.in_proj_z(x).view(b * self.num_v_heads, self.head_v_dim)
         out = self.norm(core.to(x.dtype).reshape(b * self.num_v_heads, self.head_v_dim), z).view(b, 1, self.value_dim)
